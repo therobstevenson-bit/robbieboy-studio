@@ -1,0 +1,24 @@
+---
+title: "A focused tooling sprint"
+summary: "What two weeks of CLI work taught me about feedback loops and scope control."
+date: "2026-02-02"
+tags: ["CLI", "DX", "Workflow"]
+relatedProject: "paper-trail-cli"
+status: "published"
+---
+
+Short sprints are dangerous in the best way: they force a single thesis.
+
+## Thesis
+
+Make a build log navigable without opening a 20 MB text file. Everything else is a distraction.
+
+## Tactics that worked
+
+- Normalize paths early so diffs line up across machines.
+- Group by rule ID first, file second—humans scan categories before filenames.
+- Ship a `--json` mode for automation before polishing HTML output.
+
+## Tactics that did not
+
+- Fancy TUI animations before core navigation worked. Pretty is not helpful if you cannot jump.
