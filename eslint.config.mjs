@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Playable game builds are vendored in as-is from their own repos.
+    "public/play/**",
   ]),
 ]);
 

@@ -1,0 +1,1037 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dungeon of Doom — ASCII Roguelike</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #05050a;
+    color: #8a8fa6;
+    font-family: "Consolas", "DejaVu Sans Mono", "Courier New", monospace;
+  }
+  body {
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    min-height: 100vh; gap: 12px; padding: 16px 8px;
+    box-sizing: border-box;
+  }
+  .masthead {
+    letter-spacing: 3px; font-size: 13px; text-transform: uppercase;
+    color: #5b6078; user-select: none;
+  }
+  .screen {
+    position: relative; display: inline-block;
+    padding: 18px; border-radius: 16px;
+    background: linear-gradient(160deg, #16161f, #0a0a12);
+    box-shadow: 0 20px 60px rgba(0,0,0,.7), inset 0 0 2px rgba(255,255,255,.08);
+    max-width: 100%;
+  }
+  canvas {
+    display: block; border-radius: 8px; background: #000;
+    max-width: 100%; height: auto; image-rendering: auto;
+  }
+  /* CRT overlays (only when .crt) */
+  .overlay { position: absolute; inset: 18px; border-radius: 8px; pointer-events: none; }
+  .screen:not(.crt) .overlay { display: none; }
+  .overlay.scan {
+    background: repeating-linear-gradient(
+      to bottom,
+      rgba(0,0,0,0) 0px, rgba(0,0,0,0) 1.5px,
+      rgba(0,0,0,.22) 1.5px, rgba(0,0,0,.22) 3px);
+    mix-blend-mode: multiply;
+  }
+  .overlay.vig {
+    background: radial-gradient(ellipse 75% 75% at center, rgba(0,0,0,0) 52%, rgba(0,0,0,.55) 100%);
+  }
+  .overlay.glow { animation: flicker 6s infinite steps(60); opacity: .04; background: #fff; }
+  @keyframes flicker { 0%,97%{opacity:.03} 98%{opacity:.09} 99%{opacity:.02} 100%{opacity:.05} }
+  .footer {
+    font-size: 12px; letter-spacing: 1px; color: #4d5268; user-select: none;
+    text-align: center; line-height: 1.6;
+  }
+  .footer b { color: #7f85a0; font-weight: normal; }
+</style>
+</head>
+<body>
+  <div class="masthead">◈ Dungeon of Doom ◈</div>
+  <div class="screen crt" id="screen">
+    <canvas id="game" width="960" height="680"></canvas>
+    <div class="overlay glow"></div>
+    <div class="overlay scan"></div>
+    <div class="overlay vig"></div>
+  </div>
+  <div class="footer">
+    Move <b>arrows / hjkl</b> · Diagonals <b>y u b n</b> · <b>&gt;</b> descend · <b>.</b> wait ·
+    <b>q</b> quaff · <b>r</b> read · &nbsp; <b>T</b> theme · <b>C</b> CRT · <b>M</b> mute · <b>?</b> help
+  </div>
+
+<script>
+"use strict";
+(function () {
+  /* ------------------------------------------------------------------ *
+   *  DUNGEON OF DOOM — a coffee-break ASCII roguelike
+   * ------------------------------------------------------------------ */
+
+  // ---- Grid / canvas layout ----------------------------------------
+  const COLS = 80, ROWS = 34;      // full character-grid screen
+  const CW = 12, CH = 20;          // cell pixel size
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  canvas.width = COLS * CW;
+  canvas.height = ROWS * CH;
+
+  // Map panel interior lives inside a border box at (0,0)-(54,28)
+  const MAP_W = 53, MAP_H = 27;    // dungeon dimensions (cols x rows)
+  const MAP_OX = 1, MAP_OY = 1;    // screen offset of map cell (0,0)
+
+  // ---- Themes -------------------------------------------------------
+  // Color theme uses explicit per-thing colors. Green/Amber are phosphor
+  // ramps where an "intensity tone" carries the meaning instead of hue.
+  const ENT = {
+    player:'#ffe14d', wallVis:'#7d7d95', wallExp:'#34343f',
+    floorVis:'#484860', floorExp:'#22222c', stairs:'#ffd24d',
+    gold:'#ffd24d', potion:'#ff5b7f', scroll:'#7fd4ff',
+    weapon:'#cdd4e4', armor:'#9fb4d8', amulet:'#ff5cf0',
+    ui:'#9aa0b8', uiDim:'#4a4f66', uiHi:'#d8dcf0', title:'#ffd24d',
+    combat:'#ff7a6a', good:'#7fe0a0', magic:'#9fd0ff', warn:'#ffcf5a',
+    bad:'#ff4d4d', plain:'#b3b8cf'
+  };
+  const THEMES = {
+    color: { name:'Color', useEnt:true, bg:'#08080e',
+      ramp:{ hi:'#d8dcf0', accent:'#ffd24d', mid:'#9aa0b8', dim:'#565b74', faint:'#2c2f3e' } },
+    green: { name:'Green Phosphor', useEnt:false, bg:'#020d05',
+      ramp:{ hi:'#c4ffd0', accent:'#ecffd6', mid:'#33d456', dim:'#178a34', faint:'#0b4a1e' } },
+    amber: { name:'Amber Phosphor', useEnt:false, bg:'#0d0700',
+      ramp:{ hi:'#ffe0a6', accent:'#fff0c8', mid:'#e39a2a', dim:'#9a6212', faint:'#4c3008' } },
+  };
+  const THEME_ORDER = ['color','green','amber'];
+
+  // ---- Persistent options -------------------------------------------
+  const store = {
+    get(k, d){ try { const v = localStorage.getItem(k); return v===null?d:v; } catch(e){ return d; } },
+    set(k, v){ try { localStorage.setItem(k, v); } catch(e){} }
+  };
+  let themeKey = THEMES[store.get('dod_theme','color')] ? store.get('dod_theme','color') : 'color';
+  let crt = store.get('dod_crt','1') === '1';
+  applyCrtClass();
+
+  function theme(){ return THEMES[themeKey]; }
+  function applyCrtClass(){ document.getElementById('screen').classList.toggle('crt', crt); }
+
+  // Resolve a glyph's color: explicit color in Color theme, else phosphor tone.
+  function col(entColor, tone){
+    const t = theme();
+    if (t.useEnt && entColor) return entColor;
+    return t.ramp[tone || 'mid'];
+  }
+
+  // ---- JUICE: procedural sound (WebAudio, no assets) ---------------
+  const ANIM = (typeof requestAnimationFrame !== 'undefined');
+  const AC = (typeof AudioContext !== 'undefined') ? AudioContext
+           : (typeof webkitAudioContext !== 'undefined') ? webkitAudioContext : null;
+  let muted = store.get('dod_mute','0') === '1';
+  let audioCtx = null;
+  function actx(){
+    if (!AC) return null;
+    if (!audioCtx){ try { audioCtx = new AC(); } catch(e){ return null; } }
+    if (audioCtx.state === 'suspended' && audioCtx.resume) audioCtx.resume();
+    return audioCtx;
+  }
+  function beep(freq, dur, type, gain, slideTo){
+    if (muted) return; const ac = actx(); if (!ac) return;
+    const t0 = ac.currentTime;
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || 'square';
+    o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    g.gain.setValueAtTime(gain || 0.05, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t0); o.stop(t0 + dur);
+  }
+  function arp(freqs, noteDur, type, gain){
+    if (muted) return; const ac = actx(); if (!ac) return;
+    for (let i=0;i<freqs.length;i++){
+      const t0 = ac.currentTime + i*noteDur;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type || 'square';
+      o.frequency.setValueAtTime(freqs[i], t0);
+      g.gain.setValueAtTime(gain || 0.05, t0);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + noteDur);
+      o.connect(g); g.connect(ac.destination);
+      o.start(t0); o.stop(t0 + noteDur);
+    }
+  }
+  const sHit    = () => beep(200, 0.07, 'square', 0.05, 120);
+  const sHurt   = () => beep(160, 0.18, 'sawtooth', 0.07, 70);
+  const sKill   = () => { beep(320, 0.07, 'square', 0.05); beep(150, 0.15, 'square', 0.05, 90); };
+  const sWall   = () => beep(90, 0.05, 'sine', 0.035);
+  const sPickup = () => beep(660, 0.06, 'triangle', 0.05, 940);
+  const sGold   = () => { beep(900, 0.05, 'triangle', 0.05); beep(1180, 0.06, 'triangle', 0.05); };
+  const sQuaff  = () => beep(300, 0.18, 'sine', 0.06, 760);
+  const sScroll = () => arp([700, 950, 1250], 0.05, 'triangle', 0.05);
+  const sLevel  = () => arp([392, 523, 659, 784], 0.09, 'square', 0.05);
+  const sDescend= () => beep(440, 0.35, 'sine', 0.06, 120);
+  const sDeath  = () => arp([220, 175, 140, 104], 0.16, 'sawtooth', 0.07);
+  const sWin    = () => arp([523, 659, 784, 1047, 880, 1047], 0.12, 'square', 0.06);
+  function toggleMute(){ muted = !muted; store.set('dod_mute', muted?'1':'0'); if (!muted) beep(880, 0.06, 'triangle', 0.05); }
+
+  // ---- JUICE: transient visual effects -----------------------------
+  let fx = [], shake = 0, lunge = { dx:0, dy:0, life:0, max:1 };
+  function fxText(x, y, text, color){ if (!ANIM) return; fx.push({ type:'text', x, y:y-0.25, text, color, vy:-0.006, life:640, max:640 }); }
+  function fxFlash(x, y, color){ if (!ANIM) return; fx.push({ type:'flash', x, y, color, life:130, max:130 }); }
+  function fxHurt(){ if (!ANIM) return; fx.push({ type:'hurt', life:200, max:200 }); }
+  function fxBurst(x, y, color, glyph){
+    if (!ANIM) return; const n = 5 + ri(0,3);
+    for (let i=0;i<n;i++){ const a = rnd()*6.2832, sp = 0.004 + rnd()*0.007;
+      fx.push({ type:'part', x, y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, ch:glyph || pick(['*','✦','∙','·']), color, life:340+ri(0,220), max:560 }); }
+  }
+  function fxProjectile(x0, y0, x1, y1, color){
+    if (!ANIM) return; const life = 150;
+    fx.push({ type:'part', x:x0, y:y0, vx:(x1-x0)/life, vy:(y1-y0)/life, ch:'•', color, life, max:life });
+  }
+  function addShake(a){ if (ANIM) shake = Math.min(6, shake + a); }
+  function setLunge(dx, dy){ if (ANIM) lunge = { dx, dy, life:120, max:120 }; }
+
+  // ---- Content tables ----------------------------------------------
+  const MONSTERS = [
+    // glyph name                  hp  pow def   xp  color      minD  flags
+    ['r','rat',                     3,  2,  0,   2, '#a98f6b', 1],
+    ['b','giant bat',               5,  3,  0,   4, '#9a7bd0', 1, {fast:true}],
+    ['k','kobold',                  6,  3,  0,   3, '#c07a3a', 1],
+    ['s','snake',                   6,  4,  0,   4, '#77c777', 2],
+    ['j','jackal',                  5,  3,  0,   3, '#b8a06a', 2, {fast:true}],
+    ['c','centipede',               8,  4,  1,   5, '#c98a4a', 2],
+    ['g','goblin',                 10,  4,  1,   6, '#6fae4a', 3],
+    ['h','hobgoblin',              13,  5,  1,   8, '#5f9e6a', 3],
+    ['K','kobold archer',           8,  4,  0,   7, '#e0a24a', 3, {ranged:5}],
+    ['o','orc',                    15,  6,  2,  10, '#4f9e5c', 4],
+    ['Z','zombie',                 18,  5,  3,  10, '#8a9a6a', 4],
+    ['w','will-o-wisp',            10,  6,  0,  13, '#8fe0ff', 4, {ranged:6, fast:true}],
+    ['O','ogre',                   26,  9,  3,  18, '#c07a3a', 5],
+    ['q','quasit',                 16,  8,  2,  16, '#b06ad0', 5, {fast:true}],
+    ['T','troll',                  34, 11,  4,  26, '#55b06a', 6, {regen:2}],
+    ['W','wraith',                 28, 11,  5,  30, '#9a8fe0', 6],
+    ['V','vampire',                32, 12,  5,  36, '#d05a7a', 7, {regen:1}],
+    ['L','lich',                   30, 13,  4,  44, '#b0b0ff', 7, {ranged:6}],
+    ['Y','yeti',                   40, 13,  5,  40, '#d8e8ff', 8],
+    ['D','dragon',                 55, 15,  6,  70, '#ff5a3c', 8, {ranged:7}],
+    ['A','ancient wyrm',           70, 17,  7, 100, '#ff7a2c', 9, {ranged:8}],
+  ];
+  // The boss that guards the Amulet on the win floor.
+  const BOSS = ['Ω','Malgovar the Dungeon Lord', 95, 17, 7, 260, '#ff3b6a', 8, {regen:2}];
+  const WEAPONS = [ // ascending power
+    ['fists',0],['dagger',2],['short sword',4],['mace',6],
+    ['long sword',8],['battle axe',10],['war hammer',12],['runeblade',15]
+  ];
+  const ARMORS = [
+    ['clothes',0],['leather',1],['studded',2],['ring mail',3],
+    ['chain mail',4],['plate mail',5],['dragonscale',6]
+  ];
+  const WIN_DEPTH = 8;
+
+  // ---- META PROGRESSION: the Soul Forge ----------------------------
+  // Earn Soul Shards every run; spend them on permanent upgrades that
+  // persist across deaths. This is the "one more run" hook.
+  const UPGRADES = [
+    { id:'vitality',   name:'Vitality',   desc:'+5 max HP each level',        max:6, base:15, growth:1.6 },
+    { id:'might',      name:'Might',      desc:'+1 power each level',         max:5, base:25, growth:1.8 },
+    { id:'toughness',  name:'Toughness',  desc:'+1 defense each level',       max:4, base:30, growth:1.9 },
+    { id:'provisions', name:'Provisions', desc:'start with +1 healing potion',max:4, base:12, growth:1.5 },
+    { id:'arcana',     name:'Arcana',     desc:'start with +1 teleport scroll',max:3, base:16, growth:1.6 },
+    { id:'armory',     name:'Armory',     desc:'begin with better gear',      max:3, base:55, growth:2.1 },
+    { id:'greed',      name:'Greed',      desc:'+15% gold & shards',          max:3, base:30, growth:1.8 },
+    { id:'luck',       name:'Luck',       desc:'more & better loot',          max:3, base:25, growth:1.7 },
+  ];
+  const upCost = (u, lvl) => Math.round(u.base * Math.pow(u.growth, lvl));  // cost of the NEXT level
+  function defaultMeta(){
+    const up = {}; for (const u of UPGRADES) up[u.id] = 0;
+    return { shards:0, up, best:{ score:0, depth:0, kills:0, wins:0 }, runs:0 };
+  }
+  function loadMeta(){
+    const d = defaultMeta();
+    try { const s = localStorage.getItem('dod_meta'); if (s){ const o = JSON.parse(s);
+      d.shards = o.shards|0; d.runs = o.runs|0;
+      if (o.up) for (const u of UPGRADES) d.up[u.id] = o.up[u.id]|0;
+      if (o.best) Object.assign(d.best, o.best);
+    } } catch(e){}
+    return d;
+  }
+  function saveMeta(){ try { localStorage.setItem('dod_meta', JSON.stringify(meta)); } catch(e){} }
+  let meta = loadMeta();
+  const greedMult = () => 1 + meta.up.greed * 0.15;
+
+  // ---- RNG helpers --------------------------------------------------
+  const rnd = Math.random;
+  const ri = (a,b) => a + Math.floor(rnd()*(b-a+1));       // inclusive
+  const pick = arr => arr[Math.floor(rnd()*arr.length)];
+  const clamp = (v,a,b) => v<a?a:(v>b?b:v);
+
+  // ---- Game state ---------------------------------------------------
+  let map, explored, visible, distMap, entities, items, player;
+  let depth, mode, log, killed;
+  let runReward = 0, newBests = {}, shopSel = 0, prevMode = 'title';
+
+  function newPlayer(){
+    return {
+      x:0, y:0, glyph:'@',
+      hp:24, maxhp:24, basePow:4, baseDef:1,
+      level:1, xp:0, xpNext:20, gold:0,
+      potions:1, scrolls:0,
+      weapon:0, armor:0,           // indexes into WEAPONS/ARMORS
+    };
+  }
+  const pPow = () => player.basePow + WEAPONS[player.weapon][1];
+  const pDef = () => player.baseDef + ARMORS[player.armor][1];
+
+  // ================================================================= //
+  //  MAP GENERATION
+  // ================================================================= //
+  function genLevel(){
+    map = Array.from({length:MAP_H}, () => new Array(MAP_W).fill('#'));
+    explored = Array.from({length:MAP_H}, () => new Array(MAP_W).fill(false));
+    entities = [];
+    items = [];
+
+    const rooms = [];
+    const tries = 60, maxRooms = 12;
+    for (let t=0; t<tries && rooms.length<maxRooms; t++){
+      const w = ri(4,9), h = ri(3,6);
+      const x = ri(1, MAP_W-w-2), y = ri(1, MAP_H-h-2);
+      const r = {x,y,w,h,cx:(x+((w/2)|0)), cy:(y+((h/2)|0))};
+      if (rooms.some(o => x <= o.x+o.w+1 && x+w+1 >= o.x && y <= o.y+o.h+1 && y+h+1 >= o.y)) continue;
+      for (let yy=y; yy<y+h; yy++) for (let xx=x; xx<x+w; xx++) map[yy][xx]='.';
+      rooms.push(r);
+    }
+    // connect rooms with L-shaped corridors
+    for (let i=1; i<rooms.length; i++){
+      const a = rooms[i-1], b = rooms[i];
+      if (rnd()<0.5){ hCorridor(a.cx,b.cx,a.cy); vCorridor(a.cy,b.cy,b.cx); }
+      else         { vCorridor(a.cy,b.cy,a.cx); hCorridor(a.cx,b.cx,b.cy); }
+    }
+
+    // player start
+    player.x = rooms[0].cx; player.y = rooms[0].cy;
+
+    // stairs down in the last room
+    const last = rooms[rooms.length-1];
+    map[last.cy][last.cx] = '>';
+
+    // populate (skip starting room)
+    for (let i=1; i<rooms.length; i++) populate(rooms[i]);
+
+    // guaranteed loot, an occasional guarded vault, and the Amulet
+    scatterLoot(rooms);
+    maybeVault(rooms);
+    if (depth >= WIN_DEPTH && !anyItem('amulet')){
+      const r = pick(rooms.slice(1).length ? rooms.slice(1) : rooms);
+      placeItem(r, {type:'amulet', glyph:'"', color:ENT.amulet, name:'the Amulet of Yendor'});
+      const spot = freeSpot(r) || {x:r.cx, y:r.cy};
+      entities.push({ glyph:BOSS[0], name:BOSS[1], maxhp:BOSS[2], hp:BOSS[2], pow:BOSS[3], def:BOSS[4],
+        xp:BOSS[5], color:BOSS[6], flags:BOSS[8]||{}, x:spot.x, y:spot.y, awake:false, seen:false, boss:true });
+    }
+
+    computeFOV();
+    computeDist();
+  }
+  function hCorridor(x1,x2,y){ for (let x=Math.min(x1,x2); x<=Math.max(x1,x2); x++) if(map[y][x]==='#') map[y][x]='.'; }
+  function vCorridor(y1,y2,x){ for (let y=Math.min(y1,y2); y<=Math.max(y1,y2); y++) if(map[y][x]==='#') map[y][x]='.'; }
+
+  function populate(room){
+    const count = ri(0, depth>5?3:depth>2?2:1) + (rnd()<0.5?1:0);
+    for (let i=0;i<count;i++){
+      const spot = freeSpot(room); if(!spot) continue;
+      const pool = MONSTERS.filter(m => m[7] <= depth);
+      // bias toward tougher monsters as you descend
+      const weighted = pool.filter(m => m[7] >= depth-3);
+      const def = pick(weighted.length?weighted:pool);
+      const scale = 1 + (depth - def[7]) * 0.12;
+      entities.push({
+        glyph:def[0], name:def[1],
+        maxhp:Math.round(def[2]*scale), hp:Math.round(def[2]*scale),
+        pow:Math.round(def[3]*scale), def:def[4],
+        xp:def[5], color:def[6], flags:def[8]||{},
+        x:spot.x, y:spot.y, awake:false, seen:false,
+      });
+    }
+  }
+  const POTION_COLORS = { heal:'#ff5b7f', strength:'#ff9f4a', life:'#ff5cd0' };
+  const SCROLL_COLORS = { teleport:'#7fd4ff', mapping:'#a6ffd0' };
+  function potionItem(sub){ return {type:'potion', sub, glyph:'!', color:POTION_COLORS[sub]||ENT.potion, name:'a potion'}; }
+  function scrollItem(sub){ return {type:'scroll', sub, glyph:'?', color:SCROLL_COLORS[sub]||ENT.scroll, name:'a scroll'}; }
+  // Gear tiers scale with depth; armor is deliberately slower than weapons so
+  // heavy defense stays a late-game prize rather than something you cap by depth 4.
+  function weaponTier(bonus){ return clamp(Math.round(depth*0.85) + ri(-1,1) + (bonus||0), 1, WEAPONS.length-1); }
+  function armorTier(bonus){  return clamp(Math.round(depth*0.6)  + ri(-1,1) + (bonus||0), 1, ARMORS.length-1); }
+
+  function scatterLoot(rooms){
+    const rest = rooms.slice(1).length ? rooms.slice(1) : rooms;
+    const luck = meta.up.luck;                       // 0..3, sweetens drops
+    for (let i=0;i<ri(2,4);i++) placeItem(pick(rest), {type:'gold', glyph:'$', color:ENT.gold, name:'gold', amount:ri(5,15)+depth*4});
+    for (let i=0;i<ri(1,2)+ (luck && rnd()<luck*0.25 ? 1:0);i++) placeItem(pick(rest), potionItem(pick(['heal','heal','heal','strength','life'])));
+    if (rnd()<0.6 + luck*0.08) placeItem(pick(rest), scrollItem(pick(['teleport','teleport','mapping'])));
+    if (rnd()<0.6 + luck*0.08){ const t=weaponTier(luck>1?1:0); placeItem(pick(rest), {type:'weapon', glyph:'/', color:ENT.weapon, idx:t, name:'a '+WEAPONS[t][0]}); }
+    if (rnd()<0.45 + luck*0.07){ const t=armorTier(luck>1?1:0); placeItem(pick(rest), {type:'armor', glyph:'[', color:ENT.armor, idx:t, name:ARMORS[t][0]+' armor'}); }
+  }
+  // Occasionally a room is a treasure vault: extra gold + strong gear, but guarded.
+  function maybeVault(rooms){
+    if (rooms.length < 3 || rnd() > 0.33) return;
+    const v = pick(rooms.slice(1));
+    for (let i=0;i<ri(2,4);i++) placeItem(v, {type:'gold', glyph:'$', color:ENT.gold, name:'gold', amount:ri(15,30)+depth*6});
+    const wt = weaponTier(1);   // vaults run a tier richer than the floor
+    placeItem(v, {type:'weapon', glyph:'/', color:ENT.weapon, idx:wt, name:'a '+WEAPONS[wt][0]});
+    if (rnd()<0.6){ const at = armorTier(1); placeItem(v, {type:'armor', glyph:'[', color:ENT.armor, idx:at, name:ARMORS[at][0]+' armor'}); }
+    for (let i=0;i<ri(1,2);i++){
+      const s = freeSpot(v); if (!s) continue;
+      let pool = MONSTERS.filter(m => m[7] <= depth+1 && m[7] >= Math.max(1,depth-1));
+      if (!pool.length) pool = MONSTERS.filter(m => m[7] <= depth);
+      const def = pick(pool); if (!def) continue;
+      const scale = 1 + Math.max(0, depth - def[7]) * 0.12;
+      entities.push({ glyph:def[0], name:def[1], maxhp:Math.round(def[2]*scale), hp:Math.round(def[2]*scale),
+        pow:Math.round(def[3]*scale), def:def[4], xp:def[5], color:def[6], flags:def[8]||{}, x:s.x, y:s.y, awake:false, seen:false });
+    }
+  }
+  function placeItem(room, it){ const s=freeSpot(room); if(s){ it.x=s.x; it.y=s.y; items.push(it); } }
+  function anyItem(type){ return items.some(i=>i.type===type); }
+  function freeSpot(room){
+    for (let t=0;t<20;t++){
+      const x = ri(room.x, room.x+room.w-1), y = ri(room.y, room.y+room.h-1);
+      if (map[y][x]!=='.' ) continue;
+      if (x===player.x && y===player.y) continue;
+      if (monsterAt(x,y) || itemAt(x,y)) continue;
+      return {x,y};
+    }
+    return null;
+  }
+
+  // ================================================================= //
+  //  FIELD OF VIEW — recursive shadowcasting
+  // ================================================================= //
+  const OCT = [[1,0,0,1],[0,1,1,0],[0,-1,1,0],[-1,0,0,1],
+               [-1,0,0,-1],[0,-1,-1,0],[0,1,-1,0],[1,0,0,-1]];
+  const FOV_R = 8;
+  function inBounds(x,y){ return x>=0 && y>=0 && x<MAP_W && y<MAP_H; }
+  function opaque(x,y){ return !inBounds(x,y) || map[y][x]==='#'; }
+  function markVis(x,y){ if(inBounds(x,y)){ visible.add(y*MAP_W+x); explored[y][x]=true; } }
+
+  function computeFOV(){
+    visible = new Set();
+    markVis(player.x, player.y);
+    for (const o of OCT) castLight(player.x, player.y, 1, 1.0, 0.0, o[0],o[1],o[2],o[3]);
+  }
+  function castLight(cx,cy,row,start,end, xx,xy,yx,yy){
+    if (start < end) return;
+    let newStart = 0, blocked = false;
+    for (let dist=row; dist<=FOV_R && !blocked; dist++){
+      const dy = -dist;
+      for (let dx=-dist; dx<=0; dx++){
+        const mx = cx + dx*xx + dy*xy, my = cy + dx*yx + dy*yy;
+        const lSlope = (dx-0.5)/(dy+0.5), rSlope = (dx+0.5)/(dy-0.5);
+        if (!inBounds(mx,my) || start < rSlope) continue;
+        if (end > lSlope) break;
+        if (dx*dx + dy*dy <= FOV_R*FOV_R) markVis(mx,my);
+        if (blocked){
+          if (opaque(mx,my)){ newStart = rSlope; continue; }
+          else { blocked = false; start = newStart; }
+        } else if (opaque(mx,my) && dist < FOV_R){
+          blocked = true;
+          castLight(cx,cy,dist+1,start,lSlope, xx,xy,yx,yy);
+          newStart = rSlope;
+        }
+      }
+    }
+  }
+  const isVisible = (x,y) => visible.has(y*MAP_W+x);
+
+  // ================================================================= //
+  //  MONSTER PATHING — BFS distance field from the player
+  // ================================================================= //
+  const DIRS8 = [[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1]];
+  function walkable(x,y){ return inBounds(x,y) && map[y][x] !== '#'; }
+  function computeDist(){
+    distMap = Array.from({length:MAP_H}, () => new Array(MAP_W).fill(Infinity));
+    const q = [[player.x, player.y]]; distMap[player.y][player.x] = 0;
+    for (let i=0; i<q.length; i++){
+      const [x,y] = q[i], d = distMap[y][x];
+      for (const [ddx,ddy] of DIRS8){
+        const nx=x+ddx, ny=y+ddy;
+        if (walkable(nx,ny) && distMap[ny][nx]===Infinity){ distMap[ny][nx]=d+1; q.push([nx,ny]); }
+      }
+    }
+  }
+
+  // ================================================================= //
+  //  LOOKUPS / MESSAGE LOG
+  // ================================================================= //
+  function monsterAt(x,y){ return entities.find(e => e.x===x && e.y===y); }
+  function itemAt(x,y){ return items.find(i => i.x===x && i.y===y); }
+  function addMsg(text, cat){ log.push({text, cat:cat||'plain'}); if (log.length>40) log.shift(); }
+
+  // ================================================================= //
+  //  TURN / ACTIONS
+  // ================================================================= //
+  function toTitle(){ mode = 'title'; shopSel = 0; render(); }
+
+  function startRun(){
+    player = newPlayer();
+    // apply the permanent upgrades bought in the Soul Forge
+    player.maxhp = 24 + meta.up.vitality*5; player.hp = player.maxhp;
+    player.basePow = 4 + meta.up.might;
+    player.baseDef = 1 + meta.up.toughness;
+    player.potions = 1 + meta.up.provisions;
+    player.scrolls = 0 + meta.up.arcana;
+    player.weapon = Math.min(meta.up.armory, WEAPONS.length-1);
+    player.armor  = Math.min(Math.max(0, meta.up.armory-1), ARMORS.length-1);  // armor lags weapon by a tier
+    depth = 1; mode = 'play'; log = []; killed = 0; runReward = 0; newBests = {};
+    genLevel();
+    addMsg('You enter the Dungeon of Doom.', 'magic');
+    addMsg('Reach depth '+WIN_DEPTH+' and seize the Amulet of Yendor.', 'warn');
+    render();
+  }
+
+  // Bank a finished run: award Soul Shards and update records.
+  function bankRun(won){
+    runReward = Math.round((depth*6 + killed*2 + Math.floor(player.gold/5) + (won?150:0)) * greedMult());
+    meta.shards += runReward;
+    meta.runs += 1;
+    newBests = {};
+    const sc = score();
+    if (sc > meta.best.score){ meta.best.score = sc; newBests.score = true; }
+    if (depth > meta.best.depth){ meta.best.depth = depth; newBests.depth = true; }
+    if (killed > meta.best.kills){ meta.best.kills = killed; newBests.kills = true; }
+    if (won) meta.best.wins += 1;
+    saveMeta();
+  }
+
+  function buyUpgrade(){
+    const u = UPGRADES[shopSel], lvl = meta.up[u.id];
+    if (lvl >= u.max){ beep(140, 0.09, 'square', 0.04); return; }        // maxed
+    const cost = upCost(u, lvl);
+    if (meta.shards < cost){ beep(120, 0.12, 'square', 0.04); return; }  // can't afford
+    meta.shards -= cost; meta.up[u.id] = lvl + 1; saveMeta();
+    sLevel();
+    render();
+  }
+
+  function tryMove(dx,dy){
+    if (mode !== 'play') return;
+    const nx = player.x+dx, ny = player.y+dy;
+    const m = monsterAt(nx,ny);
+    if (m){ playerAttack(m); endTurn(); return; }
+    if (!walkable(nx,ny)){ sWall(); return; }   // bumped a wall — no turn spent
+    player.x = nx; player.y = ny;
+    pickUp();
+    if (mode === 'play') endTurn(); else render();   // don't let monsters act after a win
+  }
+  function wait(){ if (mode==='play') endTurn(); }
+
+  function descend(){
+    if (mode !== 'play') return;
+    if (map[player.y][player.x] !== '>'){ addMsg('There are no stairs here.', 'warn'); render(); return; }
+    depth++;
+    sDescend();
+    addMsg('You descend to depth '+depth+'…', 'magic');
+    genLevel(); render();
+  }
+
+  function revealLevel(){ for (let y=0;y<MAP_H;y++) for (let x=0;x<MAP_W;x++) explored[y][x]=true; }
+  function pickUp(){
+    const it = itemAt(player.x, player.y);
+    if (!it) return;
+    const rm = () => { items = items.filter(o => o !== it); };
+    switch (it.type){
+      case 'gold': {
+        const amt = Math.round(it.amount * greedMult());
+        player.gold += amt; addMsg('You pick up '+amt+' gold.', 'good'); sGold(); rm(); break; }
+      case 'potion':
+        if (it.sub==='strength'){ player.basePow += 2; addMsg('A Potion of Strength! You feel mightier. (+2 power)', 'good'); fxText(player.x,player.y,'+STR',col(ENT.good,'hi')); sQuaff(); addShake(1.5); }
+        else if (it.sub==='life'){ player.maxhp += 6; player.hp += 6; addMsg('A Potion of Life! Your vigor swells. (+6 max HP)', 'good'); fxText(player.x,player.y,'+LIFE',col(ENT.good,'hi')); sQuaff(); }
+        else { player.potions++; addMsg('You find a healing potion. ('+player.potions+' held — press q)', 'good'); sPickup(); }
+        rm(); break;
+      case 'scroll':
+        if (it.sub==='mapping'){ revealLevel(); addMsg('A Scroll of Magic Mapping — the dungeon unfolds before you!', 'magic'); sScroll(); }
+        else { player.scrolls++; addMsg('You find a scroll of teleport. ('+player.scrolls+' held — press r)', 'magic'); sPickup(); }
+        rm(); break;
+      case 'weapon':
+        if (it.idx > player.weapon){ player.weapon = it.idx; addMsg('You now wield the '+WEAPONS[it.idx][0]+' (+'+WEAPONS[it.idx][1]+').', 'good'); fxText(player.x,player.y,WEAPONS[it.idx][0],col(ENT.weapon,'hi')); sPickup(); }
+        else addMsg('You leave the '+WEAPONS[it.idx][0]+' — no better than your '+WEAPONS[player.weapon][0]+'.', 'plain');
+        rm(); break;
+      case 'armor':
+        if (it.idx > player.armor){ player.armor = it.idx; addMsg('You don the '+ARMORS[it.idx][0]+' armor (+'+ARMORS[it.idx][1]+').', 'good'); fxText(player.x,player.y,ARMORS[it.idx][0],col(ENT.armor,'hi')); sPickup(); }
+        else addMsg('You leave the '+ARMORS[it.idx][0]+' armor — no better than yours.', 'plain');
+        rm(); break;
+      case 'amulet':
+        rm(); win(); break;
+    }
+  }
+
+  function quaff(){
+    if (mode!=='play') return;
+    if (player.potions<=0){ addMsg('You have no potions.', 'warn'); render(); return; }
+    player.potions--;
+    const heal = ri(9,15);
+    player.hp = Math.min(player.maxhp, player.hp+heal);
+    addMsg('You quaff a potion and recover '+heal+' HP.', 'good');
+    fxText(player.x, player.y, '+'+heal, col(ENT.good,'hi')); sQuaff();
+    endTurn();
+  }
+  function readScroll(){
+    if (mode!=='play') return;
+    if (player.scrolls<=0){ addMsg('You have no scrolls.', 'warn'); render(); return; }
+    player.scrolls--;
+    // teleport to a random reachable floor tile
+    for (let t=0;t<200;t++){
+      const x=ri(0,MAP_W-1), y=ri(0,MAP_H-1);
+      if (map[y][x]==='.' && !monsterAt(x,y) && !(x===player.x&&y===player.y)){
+        player.x=x; player.y=y; addMsg('The scroll crackles — you blink across the dungeon!', 'magic');
+        fxFlash(x,y, col('#7fd4ff','accent')); sScroll(); break;
+      }
+    }
+    endTurn();
+  }
+
+  function playerAttack(m){
+    const dmg = Math.max(1, pPow() - m.def + ri(-1,2));
+    m.hp -= dmg; m.awake = true;
+    setLunge(Math.sign(m.x-player.x), Math.sign(m.y-player.y));
+    fxFlash(m.x, m.y, col('#ffffff','accent'));
+    fxText(m.x, m.y, ''+dmg, col('#ffffff','hi'));
+    sHit(); addShake(1);
+    if (m.hp <= 0){
+      entities = entities.filter(e => e !== m);
+      killed++;
+      fxBurst(m.x, m.y, col(m.color,'hi'), m.glyph);
+      addShake(m.boss?4:2); sKill();
+      addMsg((m.boss?'You have slain ':'You slay the ')+m.name+'!', 'combat');
+      gainXp(m.xp);
+    } else {
+      addMsg('You hit the '+m.name+' ('+dmg+').', 'combat');
+    }
+  }
+  function monsterAttack(m){
+    const raw = m.pow - pDef() + ri(-1,1);
+    let dmg = Math.max(0, raw);
+    if (dmg === 0 && rnd() < 0.7) dmg = 1;    // armor blunts but never fully negates
+    player.hp -= dmg;
+    if (dmg > 0){
+      addMsg((raw<=0 ? 'The '+m.name+' grazes you (' : 'The '+m.name+' hits you (')+dmg+').', 'combat');
+      fxText(player.x, player.y, '-'+dmg, col(ENT.combat,'hi'));
+      if (dmg >= 3){ fxFlash(player.x, player.y, col('#ff4d4d','accent')); fxHurt(); }
+      addShake(dmg>=6?3 : dmg>=3?1.6 : 0.7); sHurt();
+    } else {
+      addMsg('The '+m.name+'’s blow glances off your armor.', 'plain');
+    }
+    if (player.hp <= 0) die(m);
+  }
+  function rangedAttack(m){
+    const raw = m.pow - pDef() + ri(-2,1);
+    let dmg = Math.max(0, raw);
+    if (dmg === 0 && rnd() < 0.6) dmg = 1;
+    fxProjectile(m.x, m.y, player.x, player.y, col(m.color,'hi'));
+    player.hp -= dmg;
+    if (dmg > 0){
+      addMsg((raw<=0 ? 'The '+m.name+' nicks you from afar (' : 'The '+m.name+' strikes you from afar (')+dmg+').', 'combat');
+      fxText(player.x, player.y, '-'+dmg, col(ENT.combat,'hi')); if (dmg>=3) fxHurt(); addShake(dmg>=5?2:1); sHurt();
+    } else {
+      addMsg('The '+m.name+'’s bolt whistles past.', 'plain');
+    }
+    if (player.hp <= 0) die(m);
+  }
+
+  function gainXp(x){
+    player.xp += x;
+    while (player.xp >= player.xpNext){
+      player.xp -= player.xpNext;
+      player.level++;
+      player.xpNext = 10 + player.level*10;
+      player.maxhp += 5; player.hp = player.maxhp;
+      if (player.level % 2 === 0) player.basePow++;
+      if (player.level % 3 === 0) player.baseDef++;
+      addMsg('✦ You reach level '+player.level+'! You feel stronger.', 'warn');
+      fxText(player.x, player.y-0.6, 'LEVEL UP!', col('#ffe14d','accent')); addShake(2); sLevel();
+    }
+  }
+
+  function endTurn(){
+    computeFOV(); computeDist();          // react to the player's new position first
+    for (const m of entities.slice()){
+      if (player.hp<=0) break;
+      if (!m.awake){
+        if (!isVisible(m.x,m.y)) continue;
+        m.awake = true;
+        if (!m.seen){ m.seen = true;
+          if (m.boss){ addMsg('⚠ '+m.name+' bars your path!', 'bad'); addShake(3); }
+          else addMsg('A '+m.name+' notices you.', 'warn');
+        }
+      }
+      if (m.flags.regen && m.hp < m.maxhp) m.hp = Math.min(m.maxhp, m.hp + m.flags.regen);
+      const acted = monsterAct(m);
+      if (m.flags.fast && acted === 'move' && player.hp > 0) monsterAct(m);  // fast: a second step
+    }
+    render();
+  }
+  // One monster action: ranged shot, melee bump, or a step down the distance field.
+  function monsterAct(m){
+    const dist = Math.max(Math.abs(m.x-player.x), Math.abs(m.y-player.y));
+    if (m.flags.ranged && dist >= 2 && dist <= m.flags.ranged && isVisible(m.x,m.y)){ rangedAttack(m); return 'attack'; }
+    if (dist <= 1){ monsterAttack(m); return 'attack'; }
+    let best=null, bd=distMap[m.y][m.x];
+    for (const [ddx,ddy] of DIRS8){
+      const nx=m.x+ddx, ny=m.y+ddy;
+      if (!walkable(nx,ny)) continue;
+      if (monsterAt(nx,ny) || (nx===player.x&&ny===player.y)) continue;
+      if (distMap[ny][nx] < bd){ bd=distMap[ny][nx]; best={x:nx,y:ny}; }
+    }
+    if (best){ m.x=best.x; m.y=best.y; return 'move'; }
+    return 'none';
+  }
+
+  function score(){ return player.gold + depth*50 + killed*8 + player.level*20; }
+  function die(m){ mode='dead'; addMsg('The '+m.name+' deals the killing blow. You die on depth '+depth+'.', 'bad'); bankRun(false); sDeath(); addShake(5); fxHurt(); }
+  function win(){ mode='won'; addMsg('You seize the Amulet of Yendor! The dungeon trembles.', 'magic'); bankRun(true); sWin(); addShake(3); }
+
+  // ================================================================= //
+  //  RENDERING
+  // ================================================================= //
+  function putChar(cx,cy,ch,color){
+    const px = cx*CW + CW/2, py = cy*CH + CH/2;
+    ctx.shadowBlur = crt ? CW*0.75 : 0;
+    ctx.shadowColor = color;
+    ctx.fillStyle = color;
+    ctx.fillText(ch, px, py);
+  }
+  function putText(cx,cy,str,color){ for (let i=0;i<str.length;i++) putChar(cx+i,cy,str[i],color); }
+  function box(x0,y0,x1,y1,color){
+    putChar(x0,y0,'┌',color); putChar(x1,y0,'┐',color);
+    putChar(x0,y1,'└',color); putChar(x1,y1,'┘',color);
+    for (let x=x0+1;x<x1;x++){ putChar(x,y0,'─',color); putChar(x,y1,'─',color); }
+    for (let y=y0+1;y<y1;y++){ putChar(x0,y,'│',color); putChar(x1,y,'│',color); }
+  }
+  function clearCells(cx,cy,len){ ctx.shadowBlur=0; ctx.fillStyle=theme().bg; ctx.fillRect(cx*CW, cy*CH, len*CW, CH); }
+
+  function drawScene(){
+    ctx.font = 'bold '+Math.round(CH*0.8)+'px "Consolas","DejaVu Sans Mono","Courier New",monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+    if (mode==='title'){ drawTitle(); return; }
+
+    // panels
+    box(0,0,54,28, col(ENT.uiDim,'faint'));
+    box(54,0,79,28, col(ENT.uiDim,'faint'));
+    box(0,28,79,33, col(ENT.uiDim,'faint'));
+    const title = ' D U N G E O N   O F   D O O M ';
+    clearCells(19,0,title.length); putText(19,0,title, col(ENT.title,'accent'));
+    const dlabel = '[ Depth '+depth+' ]';
+    clearCells(54-dlabel.length-2,28,dlabel.length); putText(54-dlabel.length-2,28,dlabel, col(ENT.title,'accent'));
+
+    drawMap();
+    drawSidebar();
+    drawLog();
+
+    if (mode==='help') drawHelp();
+    if (mode==='dead') drawEnd('Y O U   D I E D', ENT.bad, 'bad');
+    if (mode==='won')  drawEnd('V I C T O R Y', ENT.good, 'good');
+  }
+
+  // ---- effects layer + animation loop ------------------------------
+  function drawFx(){
+    for (const e of fx){
+      const a = clamp(e.life/e.max, 0, 1);
+      ctx.globalAlpha = a;
+      if (e.type==='text' || e.type==='part'){
+        ctx.shadowBlur = crt ? CW*0.7 : 0; ctx.shadowColor = e.color; ctx.fillStyle = e.color;
+        ctx.fillText(e.ch || e.text, (MAP_OX+e.x)*CW+CW/2, (MAP_OY+e.y)*CH+CH/2);
+      } else if (e.type==='flash'){
+        ctx.globalAlpha = a*0.55; ctx.shadowBlur = 0; ctx.fillStyle = e.color;
+        ctx.fillRect((MAP_OX+e.x)*CW, (MAP_OY+e.y)*CH, CW, CH);
+      } else if (e.type==='hurt'){
+        ctx.globalAlpha = a*0.30; ctx.shadowBlur = 0; ctx.fillStyle = '#ff2323';
+        ctx.fillRect(MAP_OX*CW, MAP_OY*CH, MAP_W*CW, MAP_H*CH);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+  function updateFx(dt){
+    if (shake>0) shake = Math.max(0, shake - dt*0.02);
+    if (lunge.life>0) lunge.life -= dt;
+    for (const e of fx){
+      e.life -= dt;
+      if (e.type==='text') e.y += (e.vy||-0.006)*dt;
+      else if (e.type==='part'){ e.x += e.vx*dt; e.y += e.vy*dt; }
+    }
+    if (fx.length) fx = fx.filter(e => e.life>0);
+  }
+  function fxActive(){ return fx.length>0 || shake>0 || lunge.life>0; }
+
+  function draw(){
+    if (ctx.setTransform) ctx.setTransform(1,0,0,1,0,0);
+    ctx.shadowBlur = 0; ctx.fillStyle = theme().bg;
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    if (shake>0 && ctx.translate) ctx.translate((rnd()*2-1)*shake, (rnd()*2-1)*shake);
+    drawScene();
+    drawFx();
+    if (ctx.setTransform) ctx.setTransform(1,0,0,1,0,0);
+  }
+  let animating = false, lastT = 0;
+  function frame(t){
+    const dt = Math.min(60, t - lastT); lastT = t;
+    updateFx(dt);
+    draw();
+    if (fxActive()) requestAnimationFrame(frame);
+    else { animating = false; draw(); }
+  }
+  function animate(){
+    if (!ANIM || animating) return;
+    animating = true;
+    lastT = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+    requestAnimationFrame(frame);
+  }
+  // Public "refresh the screen": settle immediately, then animate any effects.
+  function render(){ draw(); if (ANIM && fxActive()) animate(); }
+
+  function drawMap(){
+    for (let y=0;y<MAP_H;y++){
+      for (let x=0;x<MAP_W;x++){
+        if (!explored[y][x]) continue;
+        const vis = isVisible(x,y);
+        const tile = map[y][x];
+        let ch='.', c, tone;
+        if (tile==='#'){ ch='#'; c = vis?ENT.wallVis:ENT.wallExp; tone = vis?'mid':'faint'; }
+        else if (tile==='>'){ ch='>'; c = ENT.stairs; tone = 'accent'; }
+        else { ch='·'; c = vis?ENT.floorVis:ENT.floorExp; tone = vis?'dim':'faint'; }
+        putChar(x+MAP_OX, y+MAP_OY, ch, col(c,tone));
+      }
+    }
+    // items (only where currently visible)
+    for (const it of items){ if (isVisible(it.x,it.y)) putChar(it.x+MAP_OX, it.y+MAP_OY, it.glyph, col(it.color,'accent')); }
+    // monsters
+    for (const m of entities){ if (isVisible(m.x,m.y)) putChar(m.x+MAP_OX, m.y+MAP_OY, m.glyph, col(m.color,'hi')); }
+    // player last (with a little attack-lunge offset)
+    const lo = lunge.life>0 ? (lunge.life/lunge.max)*0.45 : 0;
+    putChar(player.x+MAP_OX + lunge.dx*lo, player.y+MAP_OY + lunge.dy*lo, '@', col(ENT.player,'hi'));
+  }
+
+  function hpBar(){
+    const w=12, f=Math.round(player.hp/player.maxhp*w);
+    return '█'.repeat(Math.max(0,f)) + '░'.repeat(Math.max(0,w-f));
+  }
+  function drawSidebar(){
+    const X=56; let y=2;
+    const line = (label,val,c,tone)=>{ putText(X,y, label, col(ENT.ui,'mid')); if(val!==undefined) putText(X+9,y, ''+val, col(c||ENT.uiHi, tone||'hi')); y++; };
+    const rule = ()=>{ putText(X,y,'─'.repeat(22), col(ENT.uiDim,'faint')); y++; };
+
+    putText(X,y,'THE ADVENTURER', col(ENT.title,'accent')); y+=1;
+    rule();
+    const ratio = player.hp/player.maxhp;
+    const hpCol = ratio>0.5?ENT.good : ratio>0.25?ENT.warn : ENT.bad;
+    line('HP', player.hp+'/'+player.maxhp, hpCol, ratio>0.25?'hi':'hi');
+    putText(X,y, hpBar(), col(hpCol, 'hi')); y++;
+    line('Level', player.level, ENT.uiHi);
+    line('XP', player.xp+'/'+player.xpNext, ENT.magic,'mid');
+    line('Power', pPow(), ENT.uiHi);
+    line('Defense', pDef(), ENT.uiHi);
+    line('Gold', player.gold, ENT.gold,'accent');
+    rule();
+    line('Weapon', WEAPONS[player.weapon][0], ENT.weapon,'hi');
+    line('Armor', ARMORS[player.armor][0], ENT.armor,'hi');
+    line('Potions', player.potions+'  (q)', ENT.potion,'hi');
+    line('Scrolls', player.scrolls+'  (r)', ENT.scroll,'hi');
+    rule();
+    line('Score', score(), ENT.title,'accent');
+    rule();
+    putText(X,y,'Theme: '+theme().name, col(ENT.uiDim,'dim')); y++;
+    putText(X,y,'CRT '+(crt?'on ':'off')+'   Sound '+(muted?'off':'on'), col(ENT.uiDim,'dim')); y++;
+    y++;
+    putText(X,y,'move  arrows / hjkl', col(ENT.uiDim,'dim')); y++;
+    putText(X,y,'diag  y u b n', col(ENT.uiDim,'dim')); y++;
+    putText(X,y,'>  descend    .  wait', col(ENT.uiDim,'dim')); y++;
+    putText(X,y,'q  quaff      r  read', col(ENT.uiDim,'dim')); y++;
+    putText(X,y,'T theme C crt M mute', col(ENT.uiDim,'dim')); y++;
+    putText(X,y,'?  help', col(ENT.uiDim,'dim')); y++;
+  }
+
+  function drawLog(){
+    const recent = log.slice(-4);
+    for (let i=0;i<recent.length;i++){
+      const m = recent[i];
+      const c = ENT[m.cat] || ENT.plain;
+      const tone = (m.cat==='plain') ? 'mid' : 'hi';
+      putText(2, 29+i, m.text.slice(0,76), col(c,tone));
+    }
+  }
+
+  function panel(lines, titleColor){
+    const w = Math.max(...lines.map(l=>l.length)) + 4;
+    const h = lines.length + 2;
+    const x0 = ((COLS-w)/2)|0, y0 = ((ROWS-h)/2)|0;
+    // dim background
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect((x0-1)*CW, (y0-1)*CH, (w+2)*CW, (h+2)*CH);
+    box(x0,y0,x0+w-1,y0+h-1, col(titleColor,'accent'));
+    return {x0,y0,w};
+  }
+  function drawHelp(){
+    const lines = [
+      '          HOW TO PLAY',
+      '',
+      'Move   arrows  or  h j k l',
+      'Diag   y u b n     Numpad 1-9',
+      '.  wait     >  descend stairs',
+      'q  quaff potion    r  read scroll',
+      '',
+      'Bump into monsters to attack them.',
+      'Some monsters are fast; some strike',
+      'from range — mind the gaps.',
+      '! potions: heal, strength, life',
+      '? scrolls: teleport, magic mapping',
+      'Grab better / weapons and [ armor.',
+      '',
+      'Reach depth '+WIN_DEPTH+', best its guardian,',
+      'and seize the " Amulet to win.',
+      '',
+      'T theme    C CRT    M mute',
+      '',
+      '     press any key to return',
+    ];
+    const p = panel(lines, ENT.title);
+    for (let i=0;i<lines.length;i++){
+      const c = i===0 ? ENT.title : (i===lines.length-1 ? ENT.warn : ENT.plain);
+      const tone = i===0?'accent':(i===lines.length-1?'hi':'mid');
+      putText(p.x0+2, p.y0+1+i, lines[i], col(c,tone));
+    }
+  }
+  function drawEnd(titleText, color, cat){
+    const star = k => newBests[k] ? '   ★ BEST' : '';
+    const lines = [
+      titleText, '',
+      'Depth reached   '+depth+star('depth'),
+      'Monsters slain  '+killed+star('kills'),
+      'Gold gathered   '+player.gold,
+      'Character level '+player.level,
+      '  FINAL SCORE   '+score()+star('score'),
+      '',
+      '  ◆ Soul Shards earned   +'+runReward,
+      '  ◆ In the Forge          '+meta.shards,
+      '',
+      'press  ENTER  to return to the surface',
+    ];
+    const p = panel(lines, color);
+    for (let i=0;i<lines.length;i++){
+      let c = ENT.plain, tone='mid';
+      if (i===0){ c=color; tone='hi'; }
+      else if (lines[i].indexOf('FINAL SCORE')>=0){ c=ENT.title; tone='accent'; }
+      else if (lines[i].indexOf('◆')>=0){ c=ENT.magic; tone='hi'; }
+      else if (i===lines.length-1){ c=ENT.warn; tone='hi'; }
+      putText(p.x0+2, p.y0+1+i, lines[i], col(c,tone));
+      if (lines[i].indexOf('★ BEST')>=0) putText(p.x0+2+lines[i].indexOf('★'), p.y0+1+i, '★ BEST', col(ENT.warn,'accent'));
+    }
+  }
+
+  // ---- Title screen + the Soul Forge (meta-progression shop) --------
+  function drawTitle(){
+    box(0,0,79,33, col(ENT.uiDim,'faint'));
+    const banner = '☠   D U N G E O N   O F   D O O M   ☠';
+    putText((COLS-banner.length>>1), 2, banner, col(ENT.title,'accent'));
+    const sub = '— a coffee-break ASCII roguelike —';
+    putText((COLS-sub.length>>1), 4, sub, col(ENT.ui,'dim'));
+    putText(3, 6, '─'.repeat(74), col(ENT.uiDim,'faint'));
+
+    // Left: records
+    let y = 8; const LX = 5;
+    putText(LX, y, '◆ RECORDS', col(ENT.title,'accent')); y += 2;
+    const rec = (lbl,val) => { putText(LX, y, lbl, col(ENT.ui,'mid')); putText(LX+15, y, ''+val, col(ENT.uiHi,'hi')); y++; };
+    rec('Best Score',   meta.best.score);
+    rec('Deepest Dive', meta.best.depth ? 'depth '+meta.best.depth : '—');
+    rec('Most Slain',   meta.best.kills);
+    rec('Victories',    meta.best.wins);
+    rec('Runs Braved',  meta.runs);
+    y += 1;
+    putText(LX, y, 'Theme '+theme().name, col(ENT.uiDim,'dim')); y++;
+    putText(LX, y, 'CRT '+(crt?'on':'off')+'   Sound '+(muted?'off':'on'), col(ENT.uiDim,'dim')); y++;
+
+    // Right: the Soul Forge (shop)
+    const SX = 30; let sy = 8;
+    putText(SX, sy, '◆ THE SOUL FORGE', col(ENT.title,'accent'));
+    putText(SX+26, sy, meta.shards+' ◆', col(ENT.magic,'hi')); sy += 2;
+    for (let i=0;i<UPGRADES.length;i++){
+      const u = UPGRADES[i], lvl = meta.up[u.id], sel = i===shopSel;
+      const cur = sel ? '▶' : ' ';
+      const pips = '●'.repeat(lvl) + '○'.repeat(u.max-lvl);
+      const maxed = lvl >= u.max;
+      const cost = maxed ? 'MAX' : (upCost(u,lvl)+' ◆');
+      const afford = !maxed && meta.shards >= upCost(u,lvl);
+      putText(SX, sy, cur+' '+u.name, col(sel?ENT.uiHi:ENT.ui, sel?'hi':'mid'));
+      putText(SX+13, sy, pips, col(sel?ENT.title:ENT.uiDim, sel?'accent':'dim'));
+      putText(SX+13+u.max+2, sy, cost, col(maxed?ENT.uiDim:(afford?ENT.good:ENT.bad), maxed?'faint':(afford?'hi':'dim')));
+      sy++;
+    }
+    sy += 1;
+    const usel = UPGRADES[shopSel];
+    putText(SX, sy, '» '+usel.desc, col(ENT.magic,'mid')); sy += 2;
+    putText(SX, sy, 'Earn ◆ by diving; spend them here', col(ENT.uiDim,'dim')); sy++;
+    putText(SX, sy, 'to grow stronger every run.', col(ENT.uiDim,'dim'));
+
+    // Footer controls
+    putText(3, 31, '─'.repeat(74), col(ENT.uiDim,'faint'));
+    const ctl = '↑↓ select   → buy   ENTER  descend       T theme  C CRT  M mute  ? help';
+    putText((COLS-ctl.length>>1), 32, ctl, col(ENT.ui,'mid'));
+  }
+
+  // ================================================================= //
+  //  INPUT
+  // ================================================================= //
+  const MOVE = {
+    'arrowup':[0,-1], 'k':[0,-1], '8':[0,-1],
+    'arrowdown':[0,1], 'j':[0,1], '2':[0,1],
+    'arrowleft':[-1,0], 'h':[-1,0], '4':[-1,0],
+    'arrowright':[1,0], 'l':[1,0], '6':[1,0],
+    'y':[-1,-1], '7':[-1,-1],
+    'u':[1,-1], '9':[1,-1],
+    'b':[-1,1], '1':[-1,1],
+    'n':[1,1], '3':[1,1],
+  };
+  const cycleTheme = () => { themeKey = THEME_ORDER[(THEME_ORDER.indexOf(themeKey)+1)%THEME_ORDER.length]; store.set('dod_theme',themeKey); };
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+
+    // help overlay: any key returns to wherever it was opened from
+    if (mode==='help'){ mode = prevMode; render(); e.preventDefault(); return; }
+
+    // shared toggles (work on every screen)
+    if (k==='t'){ cycleTheme(); render(); e.preventDefault(); return; }
+    if (k==='c'){ crt=!crt; store.set('dod_crt', crt?'1':'0'); applyCrtClass(); render(); e.preventDefault(); return; }
+    if (k==='m'){ toggleMute(); render(); e.preventDefault(); return; }
+    if (k==='?' || k==='/'){ prevMode = mode; mode='help'; render(); e.preventDefault(); return; }
+
+    // title screen / the Soul Forge
+    if (mode==='title'){
+      if (k==='enter' || k===' '){ startRun(); }
+      else if (k==='arrowup'   || k==='w' || k==='k'){ shopSel = (shopSel+UPGRADES.length-1)%UPGRADES.length; render(); }
+      else if (k==='arrowdown' || k==='s' || k==='j'){ shopSel = (shopSel+1)%UPGRADES.length; render(); }
+      else if (k==='arrowright'|| k==='d' || k==='l' || k==='b'){ buyUpgrade(); }
+      e.preventDefault(); return;
+    }
+
+    // end screens: back to the surface (title), where shards can be spent
+    if (mode==='dead' || mode==='won'){
+      if (k==='r' || k==='enter' || k===' '){ toTitle(); }
+      e.preventDefault(); return;
+    }
+
+    // in-dungeon controls
+    if (MOVE[k]){ tryMove(MOVE[k][0], MOVE[k][1]); e.preventDefault(); return; }
+    if (k==='.' || k==='5' || k==='clear'){ wait(); e.preventDefault(); return; }
+    if (k==='>'){ descend(); e.preventDefault(); return; }
+    if (k==='q'){ quaff(); e.preventDefault(); return; }
+    if (k==='r'){ readScroll(); e.preventDefault(); return; }
+  });
+
+  // ---- go ----
+  toTitle();
+})();
+</script>
+</body>
+</html>

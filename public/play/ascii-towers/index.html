@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Towers — a keyboard tower defense</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin:0; padding:0; height:100%; background:#05050a; color:#8a8fa6;
+    font-family:"Consolas","DejaVu Sans Mono","Courier New",monospace; }
+  body { display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100vh; gap:12px; padding:16px 8px; box-sizing:border-box; }
+  .masthead { letter-spacing:3px; font-size:13px; text-transform:uppercase; color:#5b6078; user-select:none; }
+  .screen { position:relative; display:inline-block; padding:18px; border-radius:16px;
+    background:linear-gradient(160deg,#16161f,#0a0a12);
+    box-shadow:0 20px 60px rgba(0,0,0,.7), inset 0 0 2px rgba(255,255,255,.08); max-width:100%; }
+  canvas { display:block; border-radius:8px; background:#000; max-width:100%; height:auto; }
+  .screen.crt canvas { filter:brightness(1.13) blur(0.4px); }
+  .overlay { position:absolute; inset:18px; border-radius:8px; pointer-events:none; }
+  .screen:not(.crt) .overlay { display:none; }
+  .overlay.scan { background:repeating-linear-gradient(to bottom,
+    rgba(0,0,0,0) 0px, rgba(0,0,0,0) 1.5px, rgba(0,0,0,.22) 1.5px, rgba(0,0,0,.22) 3px); mix-blend-mode:multiply; }
+  .overlay.vig { background:radial-gradient(ellipse 75% 75% at center, rgba(0,0,0,0) 52%, rgba(0,0,0,.55) 100%); }
+  .overlay.glow { animation:flicker 6s infinite steps(60); opacity:.04; background:#fff; }
+  @keyframes flicker { 0%,97%{opacity:.03} 98%{opacity:.09} 99%{opacity:.02} 100%{opacity:.05} }
+  .footer { font-size:12px; letter-spacing:1px; color:#4d5268; user-select:none; text-align:center; line-height:1.6; }
+  .footer b { color:#7f85a0; font-weight:normal; }
+</style>
+</head>
+<body>
+  <div class="masthead">◈ ASCII Towers ◈</div>
+  <div class="screen crt" id="screen">
+    <canvas id="game" width="896" height="680"></canvas>
+    <div class="overlay glow"></div>
+    <div class="overlay scan"></div>
+    <div class="overlay vig"></div>
+  </div>
+  <div class="footer">
+    Move cursor <b>WASD / arrows</b> · <b>1-4</b> build · <b>U</b> upgrade · <b>X</b> sell ·
+    <b>Space</b> send wave · <b>F</b> 2× · &nbsp; <b>T</b> theme · <b>C</b> CRT · <b>M</b> mute
+  </div>
+
+<script>
+"use strict";
+(function () {
+  /* ------------------------------------------------------------------ *
+   *  ASCII TOWERS — a keyboard tower defense.
+   *  Move a cursor, build letter-towers on the ground, and stop the
+   *  creeps streaming along the path. Endless, escalating waves.
+   * ------------------------------------------------------------------ */
+
+  const COLS=64, ROWS=34, CW=14, CH=20;
+  const canvas=document.getElementById('game'); const ctx=canvas.getContext('2d');
+  canvas.width=COLS*CW; canvas.height=ROWS*CH;
+
+  // Field geometry (a cell grid inside a bordered box); sidebar to the right.
+  const FOX=1, FOY=3, FW=44, FH=28;
+  const SX=47;   // sidebar text column
+
+  // ---- Themes ------------------------------------------------------
+  const THEMES = {
+    color:{ name:'Color', useEnt:true, bg:'#08080e', ramp:{hi:'#d8dcf0',accent:'#ffd24d',mid:'#9aa0b8',dim:'#565b74',faint:'#2c2f3e'} },
+    green:{ name:'Green Phosphor', useEnt:false, bg:'#020d05', ramp:{hi:'#c4ffd0',accent:'#ecffd6',mid:'#33d456',dim:'#178a34',faint:'#0b4a1e'} },
+    amber:{ name:'Amber Phosphor', useEnt:false, bg:'#0d0700', ramp:{hi:'#ffe0a6',accent:'#fff0c8',mid:'#e39a2a',dim:'#9a6212',faint:'#4c3008'} },
+  };
+  const ORDER=['color','green','amber'];
+  const C={ path:'#4a4f66', ground:'#20242e', spawn:'#ff5a5a', base:'#7fe0a0',
+    cursor:'#ffe14d', hi:'#d8dcf0', mid:'#9aa0b8', dim:'#4a4f66', accent:'#ffd24d', good:'#7fe0a0', bad:'#ff5a5a', gold:'#ffd24d', xp:'#8fe0ff' };
+  const store={ get(k,d){ try{const v=localStorage.getItem(k);return v===null?d:v;}catch(e){return d;} }, set(k,v){ try{localStorage.setItem(k,v);}catch(e){} } };
+  let themeKey=THEMES[store.get('td_theme','color')]?store.get('td_theme','color'):'color';
+  let crt=store.get('td_crt','1')==='1';
+  const theme=()=>THEMES[themeKey];
+  function applyCrt(){ document.getElementById('screen').classList.toggle('crt',crt); }
+  applyCrt();
+  function col(c,tone){ const t=theme(); return (t.useEnt&&c)?c:t.ramp[tone||'mid']; }
+
+  // ---- Sound -------------------------------------------------------
+  const AC=(typeof AudioContext!=='undefined')?AudioContext:(typeof webkitAudioContext!=='undefined')?webkitAudioContext:null;
+  let muted=store.get('td_mute','0')==='1', actx=null;
+  function ac(){ if(!AC)return null; if(!actx){ try{actx=new AC();}catch(e){return null;} } if(actx.state==='suspended'&&actx.resume)actx.resume(); return actx; }
+  function beep(f,dur,type,gain,slide){ if(muted)return; const a=ac(); if(!a)return;
+    const t0=a.currentTime,o=a.createOscillator(),g=a.createGain();
+    o.type=type||'square'; o.frequency.setValueAtTime(f,t0); if(slide)o.frequency.exponentialRampToValueAtTime(slide,t0+dur);
+    g.gain.setValueAtTime(gain||0.04,t0); g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+    o.connect(g); g.connect(a.destination); o.start(t0); o.stop(t0+dur); }
+  function arp(fs,nd,type,gain){ if(muted)return; const a=ac(); if(!a)return;
+    for(let i=0;i<fs.length;i++){ const t0=a.currentTime+i*nd,o=a.createOscillator(),g=a.createGain();
+      o.type=type||'square'; o.frequency.setValueAtTime(fs[i],t0);
+      g.gain.setValueAtTime(gain||0.045,t0); g.gain.exponentialRampToValueAtTime(0.0001,t0+nd);
+      o.connect(g); g.connect(a.destination); o.start(t0); o.stop(t0+nd); } }
+  const nowMs=()=>(typeof performance!=='undefined'&&performance.now)?performance.now():Date.now();
+  const gates={}; const gated=(k,ms,fn)=>{ const n=nowMs(); if(!gates[k]||n-gates[k]>ms){ gates[k]=n; fn(); } };
+  const sArrow=()=>gated('ar',55,()=>beep(680,0.03,'square',0.014,880));
+  const sCannon=()=>gated('cn',90,()=>beep(150,0.12,'square',0.05,60));
+  const sFrost=()=>gated('fr',120,()=>beep(900,0.06,'triangle',0.02,1300));
+  const sKill=()=>gated('kl',45,()=>beep(240+Math.random()*80,0.05,'square',0.03,120));
+  const sBuild=()=>beep(200,0.1,'square',0.05,300);
+  const sUp=()=>arp([440,587,784],0.06,'triangle',0.05);
+  const sSell=()=>{ beep(900,0.05,'triangle',0.04); beep(1180,0.06,'triangle',0.04); };
+  const sLeak=()=>beep(160,0.16,'sawtooth',0.06,80);
+  const sWave=()=>arp([330,440,554],0.08,'square',0.05);
+  const sClear=()=>arp([523,659,784,1047],0.09,'square',0.05);
+  const sBoss=()=>arp([160,140,120],0.2,'sawtooth',0.06);
+  const sOver=()=>arp([220,175,140,104],0.17,'sawtooth',0.07);
+  const sStart=()=>arp([330,440,554,660],0.07,'square',0.05);
+  const sBad=()=>beep(120,0.09,'square',0.04);
+  const sHex=()=>gated('hx',90,()=>beep(420,0.08,'sawtooth',0.032,170));
+  const sTowerHit=()=>gated('th',70,()=>beep(220,0.05,'square',0.03,120));
+  const sTowerDown=()=>arp([300,220,150],0.1,'sawtooth',0.06);
+
+  const rnd=Math.random, ri=(a,b)=>a+Math.floor(rnd()*(b-a+1)), clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+
+  // ---- Content -----------------------------------------------------
+  const TDEF={
+    arrow: { name:'Arrow',  g:'A', color:'#9fd0ff', cost:40,  kind:'single',
+             dmg:[6,11,18],  range:[5,6,7.5],  cd:[0.5,0.4,0.32] },
+    cannon:{ name:'Cannon', g:'C', color:'#ff9f4a', cost:85,  kind:'splash', splash:1.9,
+             dmg:[16,26,40], range:[4.5,5,5.5],  cd:[1.25,1.05,0.85] },
+    frost: { name:'Frost',  g:'F', color:'#7fe0ff', cost:65,  kind:'frost', slowF:0.45, slowT:1.3,
+             dmg:[3,5,8],    range:[3.8,4.4,5],   cd:[0.55,0.5,0.42] },
+    sniper:{ name:'Sniper', g:'S', color:'#ff7a6a', cost:110, kind:'single',
+             dmg:[45,80,140],range:[10,12,14],   cd:[1.7,1.4,1.1] },
+  };
+  const TKEYS=['arrow','cannon','frost','sniper'];
+  const upCost=(type,lvl)=>Math.round(TDEF[type].cost*(0.7+lvl*0.55));
+  const TWHP={ arrow:44, cannon:80, frost:56, sniper:60 };            // tower hit points
+  const towerMaxHp=(type,level)=>Math.round(TWHP[type]*(1+level*0.5));
+  const CDEF={
+    grunt: { g:'o', hp:26, spd:2.9, gold:5,  lives:1,  color:'#8a9a6a' },
+    runner:{ g:'q', hp:15, spd:5.2, gold:5,  lives:1,  color:'#a98f6b' },
+    tank:  { g:'O', hp:100, spd:2.1, gold:14, lives:2,  color:'#ff7a2c' },
+    swarm: { g:'x', hp:11, spd:3.7, gold:2,  lives:1,  color:'#b06ad0' },
+    hexer: { g:'Ψ', hp:38, spd:2.4, gold:12, lives:1,  color:'#c060ff', atkRange:4.5, atkCd:1.3, atkDmg:9 },
+    boss:  { g:'Ø', hp:560, spd:1.8, gold:80, lives:12, color:'#ff3b6a' },
+  };
+
+  // ---- State -------------------------------------------------------
+  let state='title', path=[], pathSet=new Set(), spawnCell, baseCell;
+  let towers=[], towerAt={}, creeps=[], projs=[], cprojs=[], fx=[];
+  let cur={x:2,y:2}, gold=0, lives=0, wave=0, score=0, shake=0;
+  let waveActive=false, queue=[], spawnIdx=0, spawnTimer=0, prepTimer=0, speed=1, lastT=nowMs();
+  let best=loadBest();
+
+  function loadBest(){ const d={wave:0,score:0,runs:0}; try{const s=localStorage.getItem('td_best'); if(s)Object.assign(d,JSON.parse(s));}catch(e){} return d; }
+  function saveBest(){ try{localStorage.setItem('td_best',JSON.stringify(best));}catch(e){} }
+  const key=(x,y)=>x+','+y;
+  const onPath=(x,y)=>pathSet.has(key(x,y));
+  const inField=(x,y)=>x>=0&&y>=0&&x<FW&&y<FH;
+  const buildable=(x,y)=>inField(x,y)&&!onPath(x,y)&&!towerAt[key(x,y)];
+
+  // ---- Path (a serpentine that fills the field) --------------------
+  function genPath(){
+    // Generative path: a "coarse snake". On a grid of nodes spaced S tiles
+    // apart, march column-by-column to the right edge, wandering a little up or
+    // down each step. Forward progress is guaranteed, and because each column's
+    // cells sit S tiles from its neighbours', the path never touches itself and
+    // always leaves buildable gaps — so it reads clearly however it winds.
+    path=[]; pathSet=new Set();
+    const S=3, GW=Math.floor((FW-2)/S), GH=Math.floor((FH-2)/S);
+    const nodes=[]; let y=ri(0,GH-1); nodes.push({x:0,y});
+    for(let gx=0; gx<GW-1; gx++){
+      const ty=clamp(y+ri(-2,2),0,GH-1), dir=Math.sign(ty-y);
+      while(y!==ty){ y+=dir; nodes.push({x:gx,y}); }   // wander vertically in this column
+      nodes.push({x:gx+1,y});                          // step into the next column
+    }
+    // expand coarse nodes to a continuous run of tiles
+    const T=n=>({x:1+n.x*S, y:1+n.y*S});
+    let c=T(nodes[0]); path.push(c);
+    for(let i=1;i<nodes.length;i++){ const t=T(nodes[i]); let x=c.x, yy=c.y;
+      while(x!==t.x||yy!==t.y){ x+=Math.sign(t.x-x); yy+=Math.sign(t.y-yy); path.push({x,y:yy}); } c=t; }
+    for(const p of path) pathSet.add(key(p.x,p.y));
+    spawnCell=path[0]; baseCell=path[path.length-1];
+  }
+
+  function newGame(){
+    genPath(); towers=[]; towerAt={}; creeps=[]; projs=[]; cprojs=[]; fx=[];
+    gold=180; lives=18; wave=1; score=0; waveActive=false; queue=[]; spawnIdx=0; prepTimer=25; speed=1; shake=0;
+    cur={x:2,y:2}; state='play'; sStart();
+  }
+  function toTitle(){ state='title'; }
+
+  // ---- Waves -------------------------------------------------------
+  function buildWave(w){
+    const q=[]; const add=(t,n,gap)=>{ for(let i=0;i<n;i++) q.push({t,gap}); };
+    if(w%5===0){ add('boss',1,0.4); add('tank',2+Math.floor(w/4),0.9); add('hexer',2+Math.floor(w/5),0.8); add('grunt',8+w,0.45); sBoss(); }
+    else {
+      add('grunt',6+Math.floor(w*1.2),0.55);
+      if(w>=2) add('runner',3+w,0.42);
+      if(w>=3) add('tank',1+Math.floor(w*0.6),1.0);
+      if(w>=4) add('hexer',1+Math.floor(w*0.35),0.9);
+      if(w>=4) add('swarm',8+w,0.26);
+      for(let i=q.length-1;i>0;i--){ const j=Math.floor(rnd()*(i+1)); const t=q[i]; q[i]=q[j]; q[j]=t; }
+    }
+    return q;
+  }
+  function startWave(){
+    if(waveActive) return;
+    queue=buildWave(wave); spawnIdx=0; spawnTimer=0.4; waveActive=true; sWave();
+    flash('WAVE '+wave, 1.0);
+  }
+  function spawnCreep(type){
+    const d=CDEF[type], boss=type==='boss';
+    const hpMul = boss ? Math.pow(1.10,wave-1) : Math.pow(1.16,wave-1);   // compounding, so late waves bite
+    const hp = Math.round(d.hp*hpMul);
+    creeps.push({ p:0, type, g:d.g, color:d.color, gold:d.gold, lives:d.lives, boss,
+      maxhp:hp, hp, spd:d.spd, slow:0, atk:0, x:spawnCell.x, y:spawnCell.y });
+  }
+  function waveComplete(){
+    waveActive=false; const bonus=18+wave*6; gold+=bonus; score+=wave*50;
+    if(wave>best.wave) best.wave=wave; if(score>best.score) best.score=score; saveBest();
+    flash('WAVE CLEAR  +$'+bonus, 1.6); sClear(); wave++; prepTimer=18;
+  }
+
+  // ---- Build / upgrade / sell --------------------------------------
+  function tryBuild(type){
+    if(!buildable(cur.x,cur.y)){ sBad(); return; }
+    const def=TDEF[type];
+    if(gold<def.cost){ sBad(); flash('not enough gold',0.8); return; }
+    gold-=def.cost;
+    const mh=towerMaxHp(type,0);
+    const t={ x:cur.x, y:cur.y, type, level:0, cd:0, invested:def.cost, hp:mh, maxhp:mh };
+    towers.push(t); towerAt[key(cur.x,cur.y)]=t; sBuild(); spark(cur.x,cur.y,col(def.color,'hi'),6);
+  }
+  function tryUpgrade(){
+    const t=towerAt[key(cur.x,cur.y)]; if(!t){ sBad(); return; }
+    if(t.level>=2){ flash('max level',0.7); sBad(); return; }
+    const c=upCost(t.type,t.level+1);
+    if(gold<c){ sBad(); flash('not enough gold',0.8); return; }
+    gold-=c; t.level++; t.invested+=c; t.maxhp=towerMaxHp(t.type,t.level); t.hp=t.maxhp; sUp(); spark(t.x,t.y,col(TDEF[t.type].color,'hi'),8);
+  }
+  function trySell(){
+    const t=towerAt[key(cur.x,cur.y)]; if(!t){ sBad(); return; }
+    const refund=Math.round(t.invested*0.6); gold+=refund;
+    towers=towers.filter(o=>o!==t); delete towerAt[key(t.x,t.y)];
+    sSell(); flash('sold  +$'+refund,0.8); spark(t.x,t.y,col(C.gold,'accent'),6);
+  }
+
+  // ---- Combat ------------------------------------------------------
+  function creepPos(c){
+    const i=Math.floor(c.p);
+    if(i>=path.length-1) return {x:baseCell.x,y:baseCell.y};
+    const a=path[i], b=path[i+1], f=c.p-i;
+    return {x:a.x+(b.x-a.x)*f, y:a.y+(b.y-a.y)*f};
+  }
+  function damageCreep(c,dmg){
+    if(c.hp<=0) return;
+    c.hp-=dmg;
+    if(c.hp<=0){ gold+=c.gold; score+=10; sKill(); spark(c.x,c.y,col(c.color,'hi'),c.boss?12:4);
+      creeps=creeps.filter(o=>o!==c); }
+  }
+  function damageTower(t,dmg){
+    t.hp-=dmg; spark(t.x,t.y,col('#ff7a7a','hi'),2);
+    if(t.hp<=0){ towers=towers.filter(o=>o!==t); delete towerAt[key(t.x,t.y)];
+      spark(t.x,t.y,col(TDEF[t.type].color,'hi'),12); shakeAdd(2.2); sTowerDown(); flash('a tower was destroyed!',1.1); }
+    else { shakeAdd(0.3); sTowerHit(); }
+  }
+  function fireTower(t){
+    const def=TDEF[t.type], rng=def.range[t.level];
+    // target: creep furthest along the path within range
+    let best=null, bp=-1;
+    for(const c of creeps){ if(Math.hypot(c.x-t.x,c.y-t.y)<=rng && c.p>bp){ bp=c.p; best=c; } }
+    if(def.kind==='frost'){
+      let hit=false;
+      for(const c of creeps) if(Math.hypot(c.x-t.x,c.y-t.y)<=rng){ damageCreep(c,def.dmg[t.level]); c.slow=def.slowT; hit=true; }
+      if(hit){ sFrost(); t.cd=def.cd[t.level]; }
+      return;
+    }
+    if(!best) return;
+    t.cd=def.cd[t.level];
+    projs.push({ x:t.x, y:t.y, tx:best.x, ty:best.y, target:best, dmg:def.dmg[t.level],
+      kind:def.kind, splash:def.splash||0, color:def.color, g:t.type==='sniper'?'─':'•', speed:t.type==='sniper'?46:30 });
+    if(t.type==='cannon') sCannon(); else sArrow();
+  }
+
+  // ---- Effects -----------------------------------------------------
+  function spark(x,y,color,n){ n=n||4; for(let i=0;i<n;i++){ const a=rnd()*6.2832,s=2+rnd()*4;
+    fx.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,color,life:0.3+rnd()*0.2,max:0.5}); } }
+  function shakeAdd(a){ shake=Math.min(6,shake+a); }
+  let flashMsg={t:0,s:''}; function flash(s,t){ flashMsg={s,t:t||1}; }
+
+  // ---- Update ------------------------------------------------------
+  function update(dt){
+    dt*=speed;
+    if(flashMsg.t>0) flashMsg.t-=dt;
+    if(shake>0) shake=Math.max(0,shake-dt*9);
+    for(let i=fx.length-1;i>=0;i--){ const f=fx[i]; f.life-=dt; f.x+=f.vx*dt; f.y+=f.vy*dt; if(f.life<=0) fx.splice(i,1); }
+    if(state!=='play') return;
+
+    if(!waveActive){ if(prepTimer>0){ prepTimer-=dt; if(prepTimer<=0) startWave(); } }
+    else if(spawnIdx<queue.length){ spawnTimer-=dt; if(spawnTimer<=0){ spawnCreep(queue[spawnIdx].t); spawnTimer=queue[spawnIdx].gap; spawnIdx++; } }
+
+    // creeps
+    for(let i=creeps.length-1;i>=0;i--){
+      const c=creeps[i];
+      if(c.slow>0) c.slow-=dt;
+      const eff=c.spd*(c.slow>0?0.45:1);
+      c.p+=eff*dt;
+      const pos=creepPos(c); c.x=pos.x; c.y=pos.y;
+      if(c.p>=path.length-1){ lives-=c.lives; sLeak(); shakeAdd(1.4); spark(c.x,c.y,col(C.bad,'hi'),6);
+        creeps.splice(i,1); if(lives<=0){ lives=0; gameOver(); return; } }
+    }
+    // towers
+    for(const t of towers){ if(t.cd>0) t.cd-=dt; if(t.cd<=0) fireTower(t); }
+    // hexers shoot back at nearby towers
+    for(const c of creeps){
+      if(c.type!=='hexer') continue;
+      c.atk-=dt;
+      if(c.atk<=0){
+        const R=CDEF.hexer.atkRange; let bt=null, bd=1e9;
+        for(const t of towers){ const dd=Math.hypot(t.x-c.x,t.y-c.y); if(dd<=R&&dd<bd){ bd=dd; bt=t; } }
+        if(bt){ c.atk=CDEF.hexer.atkCd;
+          cprojs.push({ x:c.x, y:c.y, tx:bt.x, ty:bt.y, target:bt, dmg:CDEF.hexer.atkDmg*(1+wave*0.14), color:c.color, speed:22 }); sHex(); }
+      }
+    }
+    // projectiles
+    for(let i=projs.length-1;i>=0;i--){
+      const p=projs[i];
+      if(p.target && p.target.hp>0){ p.tx=p.target.x; p.ty=p.target.y; }
+      const dx=p.tx-p.x, dy=p.ty-p.y, d=Math.hypot(dx,dy)||1;
+      if(d<0.6){
+        if(p.kind==='splash'){ for(const c of creeps) if(Math.hypot(c.x-p.tx,c.y-p.ty)<=p.splash) damageCreep(c,p.dmg); spark(p.tx,p.ty,col(p.color,'hi'),6); shakeAdd(0.5); }
+        else if(p.target && p.target.hp>0) damageCreep(p.target,p.dmg);
+        projs.splice(i,1); continue;
+      }
+      p.x+=dx/d*p.speed*dt; p.y+=dy/d*p.speed*dt;
+    }
+    // hexer bolts striking towers
+    for(let i=cprojs.length-1;i>=0;i--){
+      const p=cprojs[i];
+      if(!p.target || towers.indexOf(p.target)<0){ cprojs.splice(i,1); continue; }
+      const dx=p.tx-p.x, dy=p.ty-p.y, d=Math.hypot(dx,dy)||1;
+      if(d<0.6){ damageTower(p.target,p.dmg); cprojs.splice(i,1); continue; }
+      p.x+=dx/d*p.speed*dt; p.y+=dy/d*p.speed*dt;
+    }
+    // wave complete?
+    if(waveActive && spawnIdx>=queue.length && creeps.length===0) waveComplete();
+  }
+  function gameOver(){ state='dead'; sOver(); shakeAdd(6); best.runs=(best.runs||0)+1;
+    if(wave>best.wave)best.wave=wave; if(score>best.score)best.score=score; saveBest(); }
+
+  // ---- Render ------------------------------------------------------
+  const px=x=>x*CW+CW/2, py=y=>y*CH+CH/2;
+  const fx0=x=>x+FOX, fy0=y=>y+FOY;
+  function glyph(ch,gx,gy,color){ ctx.fillStyle=color; ctx.fillText(ch,px(gx),py(gy)); }
+  function fgly(ch,fx,fy,color){ ctx.fillStyle=color; ctx.fillText(ch,px(fx+FOX),py(fy+FOY)); }
+  function text(cx,cy,s,color){ ctx.fillStyle=color; for(let i=0;i<s.length;i++) ctx.fillText(s[i],px(cx+i),py(cy)); }
+  function box(x0,y0,x1,y1,color){ ctx.fillStyle=color; const P=(ch,x,y)=>ctx.fillText(ch,px(x),py(y));
+    P('┌',x0,y0);P('┐',x1,y0);P('└',x0,y1);P('┘',x1,y1);
+    for(let x=x0+1;x<x1;x++){P('─',x,y0);P('─',x,y1);} for(let y=y0+1;y<y1;y++){P('│',x0,y);P('│',x1,y);} }
+
+  function render(){
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.fillStyle=theme().bg; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.font='bold '+Math.round(CH*0.82)+'px "Consolas","DejaVu Sans Mono","Courier New",monospace';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    if(shake>0) ctx.translate((rnd()*2-1)*shake,(rnd()*2-1)*shake);
+    if(state==='title'){ drawTitle(); ctx.setTransform(1,0,0,1,0,0); return; }
+
+    drawHud();
+    box(0,2,45,FOY+FH, col(C.dim,'faint'));
+    box(46,2,63,FOY+FH, col(C.dim,'faint'));
+
+    // cursor crosshair — mark the cursor's row & column on the field border
+    glyph('▼', cur.x+FOX, 2,       col(C.cursor,'accent'));
+    glyph('▲', cur.x+FOX, FOY+FH,  col(C.cursor,'accent'));
+    glyph('►', 0,         cur.y+FOY, col(C.cursor,'accent'));
+    glyph('◄', 45,        cur.y+FOY, col(C.cursor,'accent'));
+
+    // road: a faint fill under the path so the winding route reads clearly
+    ctx.globalAlpha=0.15; ctx.fillStyle=col(C.path,'dim');
+    for(const p of path) ctx.fillRect((p.x+FOX)*CW,(p.y+FOY)*CH,CW,CH);
+    ctx.globalAlpha=1;
+    for(const p of path) fgly('·',p.x,p.y, col(C.path,'mid'));
+    fgly('»',spawnCell.x,spawnCell.y, col(C.spawn,'hi'));
+    fgly('▶',baseCell.x,baseCell.y, col(C.base,'hi'));
+
+    // range ring for the tower under the cursor (or build preview)
+    const hov=towerAt[key(cur.x,cur.y)];
+    if(hov){ drawRange(hov.x,hov.y, TDEF[hov.type].range[hov.level], TDEF[hov.type].color); }
+
+    // towers (they redden and dim as hexers damage them)
+    for(const t of towers){ const r=t.hp/t.maxhp;
+      const c = r>0.66 ? col(TDEF[t.type].color, t.level>=2?'hi':'accent') : r>0.33 ? col('#ffb04a','accent') : col('#ff5a5a','hi');
+      fgly(TDEF[t.type].g, t.x,t.y, c); }
+    // fx
+    for(const f of fx){ ctx.globalAlpha=Math.max(0,f.life/f.max); fgly('∙',Math.round(f.x),Math.round(f.y),f.color); ctx.globalAlpha=1; }
+    // creeps (with a tiny HP tint: brighter = healthier)
+    for(const c of creeps){ fgly(c.g, Math.round(c.x), Math.round(c.y), col(c.color, c.slow>0?'dim':(c.boss?'accent':'hi'))); }
+    // projectiles — towers' shots, then hexers' bolts
+    for(const p of projs) fgly(p.g, p.x, p.y, col(p.color,'hi'));
+    for(const p of cprojs) fgly('✷', p.x, p.y, col(p.color,'hi'));
+
+    // cursor
+    ctx.globalAlpha=0.22; ctx.fillStyle=col(C.cursor,'accent');
+    ctx.fillRect(fx0(cur.x)*CW, fy0(cur.y)*CH, CW, CH); ctx.globalAlpha=1;
+    fgly('✛',cur.x,cur.y, col(C.cursor,'accent'));
+
+    drawSidebar();
+    if(flashMsg.t>0) text(Math.floor((46-flashMsg.s.length)/2), FOY+FH+1, flashMsg.s, col(C.accent,'accent'));
+
+    if(state==='paused') drawBanner('P A U S E D','press P to resume',C.accent);
+    if(state==='help') drawHelp();
+    if(state==='dead') drawDead();
+    ctx.setTransform(1,0,0,1,0,0);
+  }
+  function drawRange(fx,fy,r,color){
+    const steps=Math.max(12,Math.round(r*7));
+    for(let i=0;i<steps;i++){ const a=i*6.2832/steps; fgly('·', Math.round(fx+Math.cos(a)*r), Math.round(fy+Math.sin(a)*r*0.9), col(color,'dim')); }
+  }
+  function drawHud(){
+    text(1,0,'ASCII TOWERS', col(C.accent,'accent'));
+    text(15,0,'♥ '+lives, col(lives<=5?C.bad:C.good, lives<=5?'hi':'hi'));
+    text(22,0,'$ '+gold, col(C.gold,'accent'));
+    text(31,0,'WAVE '+wave, col(C.hi,'hi'));
+    text(41,0,'SCORE '+score, col(C.mid,'mid'));
+    text(53,0,'best w'+best.wave, col(C.dim,'dim'));
+    if(waveActive) text(1,1,'WAVE '+wave+' incoming — creeps left: '+(queue.length-spawnIdx+creeps.length), col(C.bad,'hi'));
+    else text(1,1,'BUILD PHASE — [Space] send wave now  (auto in '+Math.ceil(prepTimer)+'s)', col(C.good,'hi'));
+  }
+  function drawSidebar(){
+    let y=3;
+    text(SX,y,'❖ BUILD', col(C.accent,'accent')); y+=1;
+    for(let i=0;i<TKEYS.length;i++){ const t=TDEF[TKEYS[i]]; const aff=gold>=t.cost;
+      text(SX,y,'['+(i+1)+'] '+t.g+' '+t.name, col(aff?t.color:C.dim, aff?'hi':'dim'));
+      text(SX+12,y,'$'+t.cost, col(aff?C.gold:C.dim, aff?'accent':'faint')); y++; }
+    y++;
+    text(SX,y,'─'.repeat(16), col(C.dim,'faint')); y++;
+    const hov=towerAt[key(cur.x,cur.y)];
+    if(hov){ const d=TDEF[hov.type];
+      text(SX,y,d.g+' '+d.name+'  Lv'+(hov.level+1), col(d.color,'hi')); y++;
+      text(SX,y,'dmg '+d.dmg[hov.level]+'   rng '+d.range[hov.level], col(C.mid,'mid')); y++;
+      text(SX,y,'hp  '+Math.ceil(hov.hp)+'/'+hov.maxhp, col(hov.hp<hov.maxhp?C.bad:C.mid, hov.hp<hov.maxhp?'hi':'mid')); y++;
+      if(hov.level<2){ const c=upCost(hov.type,hov.level+1); text(SX,y,'[U] upgrade $'+c, col(gold>=c?C.good:C.dim, gold>=c?'hi':'dim')); y++; }
+      else { text(SX,y,'MAX LEVEL', col(C.accent,'accent')); y++; }
+      text(SX,y,'[X] sell +$'+Math.round(hov.invested*0.6), col(C.mid,'mid')); y++;
+    } else if(buildable(cur.x,cur.y)){
+      text(SX,y,'empty ground', col(C.mid,'mid')); y++;
+      text(SX,y,'press 1-4 build', col(C.dim,'dim')); y++;
+    } else {
+      text(SX,y,'the creeps’ path', col(C.dim,'dim')); y++;
+      text(SX,y,'can’t build here', col(C.dim,'dim')); y++;
+    }
+    y=FOY+FH-6;
+    text(SX,y,'─'.repeat(16), col(C.dim,'faint')); y++;
+    text(SX,y,'arrows  move ✛', col(C.dim,'dim')); y++;
+    text(SX,y,'Space  send wave', col(C.dim,'dim')); y++;
+    text(SX,y,'F  speed '+(speed>1?'2×':'1×'), col(speed>1?C.accent:C.dim, speed>1?'accent':'dim')); y++;
+    text(SX,y,'T theme  C crt', col(C.dim,'dim')); y++;
+    text(SX,y,'M mute   ? help', col(C.dim,'dim')); y++;
+  }
+  function panel(x0,y0,x1,y1,color){ ctx.fillStyle='rgba(0,0,0,0.9)'; ctx.fillRect(x0*CW,y0*CH,(x1-x0+1)*CW,(y1-y0+1)*CH);
+    box(x0,y0,x1,y1,col(color,'accent')); }
+  function drawBanner(t,s,color){ const w=Math.max(t.length,s.length)+8,x0=Math.floor((COLS-w)/2),y0=15;
+    panel(x0,y0,x0+w-1,y0+4,color); text(Math.floor((COLS-t.length)/2),y0+1,t,col(color,'hi')); text(Math.floor((COLS-s.length)/2),y0+3,s,col(C.mid,'mid')); }
+  function centerLines(lines,tc,title){
+    const w=Math.max(title.length,...lines.map(l=>l.length))+8,h=lines.length+4,x0=Math.floor((COLS-w)/2),y0=Math.floor((ROWS-h)/2);
+    panel(x0,y0,x0+w-1,y0+h-1,tc); text(Math.floor((COLS-title.length)/2),y0+1,title,col(tc,'hi'));
+    for(let i=0;i<lines.length;i++){ const s=lines[i].indexOf('SCORE')>=0; text(x0+4,y0+3+i,lines[i],col(s?C.accent:C.mid,s?'accent':'mid')); } }
+  function drawDead(){ centerLines(['You were overrun on wave '+wave+'.','','Waves cleared  '+(wave-1),'SCORE          '+score,'',
+    'best wave '+best.wave+'   ·   best score '+best.score,'','press ENTER to return'], C.bad, 'B A S E   O V E R R U N'); }
+  function drawHelp(){ centerLines([
+    'Move the ✛ cursor with WASD / arrows.',
+    'On empty ground press 1-4 to build a tower;',
+    'towers fire at creeps on their own.',
+    '',
+    '[1] A Arrow  — cheap, fast, single target',
+    '[2] C Cannon — splash damage, slow',
+    '[3] F Frost  — slows creeps in range',
+    '[4] S Sniper — long range, big hits',
+    '',
+    'U upgrades the tower under the cursor (3 levels);',
+    'upgrading also repairs it. X sells for 60% back.',
+    'Space sends the next wave early; F toggles 2× speed.',
+    '',
+    'Ψ HEXERS shoot back — they damage and destroy your',
+    'towers. Kill them fast, or rebuild what you lose.',
+    '',
+    'Let too many creeps through and your base falls.',
+    '',
+    'press any key to return'], C.accent, 'HOW TO PLAY'); }
+  function drawTitle(){
+    ctx.fillStyle=col(C.dim,'faint'); const P=(ch,x,y)=>ctx.fillText(ch,px(x),py(y));
+    for(let x=0;x<COLS;x++){P('█',x,0);P('█',x,ROWS-1);} for(let y=0;y<ROWS;y++){P('█',0,y);P('█',COLS-1,y);}
+    const b='A S C I I   T O W E R S';
+    text(Math.floor((COLS-b.length)/2),4,b,col(C.accent,'accent'));
+    const s='a keyboard tower defense';
+    text(Math.floor((COLS-s.length)/2),6,s,col(C.mid,'dim'));
+    const info=[
+      'Creeps stream » along the path to your base ▶.',
+      'Move the ✛ cursor and build letter-towers on the',
+      'ground to shoot them down before they get through.',
+      '',
+      '[1] A Arrow   [2] C Cannon',
+      '[3] F Frost   [4] S Sniper',
+      '',
+      'Earn gold on every kill. Upgrade (U), sell (X),',
+      'and hold the line through endless, rising waves.',
+    ];
+    for(let i=0;i<info.length;i++) text(Math.floor((COLS-52)/2),9+i,info[i],col(C.mid,'mid'));
+    const rec='best wave '+best.wave+'   ·   best score '+best.score+'   ·   runs '+(best.runs||0);
+    text(Math.floor((COLS-rec.length)/2),20,rec,col(C.hi,'hi'));
+    const ctl='WASD / arrows move    T theme   C CRT   M mute   ? help';
+    text(Math.floor((COLS-ctl.length)/2),23,ctl,col(C.dim,'dim'));
+    const go='press  ENTER  to defend';
+    text(Math.floor((COLS-go.length)/2),25,go,col(C.accent,'accent'));
+  }
+
+  // ---- Input -------------------------------------------------------
+  const MOVEK={ arrowup:[0,-1],w:[0,-1], arrowdown:[0,1],s:[0,1], arrowleft:[-1,0],a:[-1,0], arrowright:[1,0],d:[1,0] };
+  window.addEventListener('keydown', e=>{
+    const k=e.key.toLowerCase();
+    if(k==='t'){ themeKey=ORDER[(ORDER.indexOf(themeKey)+1)%ORDER.length]; store.set('td_theme',themeKey); e.preventDefault(); return; }
+    if(k==='c'){ crt=!crt; store.set('td_crt',crt?'1':'0'); applyCrt(); e.preventDefault(); return; }
+    if(k==='m'){ muted=!muted; store.set('td_mute',muted?'1':'0'); if(!muted)beep(880,0.06,'triangle',0.05); e.preventDefault(); return; }
+    if(state==='help'){ state='play'; e.preventDefault(); return; }
+    if(k==='?'||k==='/'){ if(state==='play'||state==='paused') state='help'; e.preventDefault(); return; }
+    if(state==='title'){ if(k==='enter'||k===' ') newGame(); e.preventDefault(); return; }
+    if(state==='dead'){ if(k==='enter'||k===' ') toTitle(); e.preventDefault(); return; }
+    if(k==='p'){ state = state==='paused'?'play':(state==='play'?'paused':state); e.preventDefault(); return; }
+    if(state!=='play'){ e.preventDefault(); return; }
+
+    if(MOVEK[k]){ cur.x=clamp(cur.x+MOVEK[k][0],0,FW-1); cur.y=clamp(cur.y+MOVEK[k][1],0,FH-1); e.preventDefault(); return; }
+    if(k==='1'){ tryBuild('arrow'); e.preventDefault(); return; }
+    if(k==='2'){ tryBuild('cannon'); e.preventDefault(); return; }
+    if(k==='3'){ tryBuild('frost'); e.preventDefault(); return; }
+    if(k==='4'){ tryBuild('sniper'); e.preventDefault(); return; }
+    if(k==='u'||k==='enter'){ tryUpgrade(); e.preventDefault(); return; }
+    if(k==='x'){ trySell(); e.preventDefault(); return; }
+    if(k===' '){ startWave(); e.preventDefault(); return; }
+    if(k==='f'){ speed = speed>1?1:2; e.preventDefault(); return; }
+  });
+
+  // ---- Main loop ---------------------------------------------------
+  function frame(t){ const dt=Math.min(0.05,(t-lastT)/1000)||0; lastT=t; update(dt); render(); requestAnimationFrame(frame); }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

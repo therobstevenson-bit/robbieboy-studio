@@ -1,4 +1,4 @@
-import fs from "fs";
+﻿import fs from "fs";
 import path from "path";
 import matter from "gray-matter";
 
@@ -10,7 +10,7 @@ export type NoteFrontmatter = {
   date: string;
   summary: string;
   tags?: string[];
-  /** Slug of a project in `data/projects.ts` */
+  /** Slug of a project in `content/projects` */
   relatedProject?: string;
   status?: "draft" | "published" | "archived";
 };
@@ -64,7 +64,7 @@ function toFrontmatter(data: Record<string, unknown>): NoteFrontmatter {
   };
 }
 
-/** ISO date string → display (short: Mon DD, YYYY; long: Month DD, YYYY). */
+/** ISO date string â†’ display (short: Mon DD, YYYY; long: Month DD, YYYY). */
 export function formatNoteDate(
   iso: string,
   style: "short" | "long" = "short",

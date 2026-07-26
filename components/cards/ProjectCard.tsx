@@ -1,5 +1,5 @@
 import Link from "next/link";
-import type { Project } from "@/data/projects";
+import type { Project } from "@/lib/projects";
 import { ProjectCoverImage } from "@/components/projects/ProjectCoverImage";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 
@@ -27,6 +27,11 @@ export function ProjectCard({ project, priorityImage = false }: ProjectCardProps
           className="pointer-events-none absolute inset-0 bg-gradient-to-t from-zinc-950/90 via-zinc-950/20 to-transparent opacity-80 transition duration-500 group-hover:opacity-70"
           aria-hidden
         />
+        {project.playUrl ? (
+          <span className="pointer-events-none absolute right-3 top-3 inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-zinc-950/80 px-2.5 py-1 text-xs font-medium text-sky-200/90 backdrop-blur-sm">
+            ▶ Playable
+          </span>
+        ) : null}
       </Link>
 
       <div className="flex flex-1 flex-col p-5 sm:p-6">
