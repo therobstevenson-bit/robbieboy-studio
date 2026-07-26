@@ -2,8 +2,10 @@ import type { Metadata } from "next";
 import Image from "next/image";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { MDXContent } from "@/components/mdx/MDXContent";
+import { ProjectPlayer } from "@/components/projects/ProjectPlayer";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { getAllProjects, getProjectBySlug } from "@/lib/projects";
+import { getProjectBySlug, getProjectSlugs } from "@/lib/projects";
 
 type ProjectPageProps = {
   params: Promise<{
@@ -12,7 +14,7 @@ type ProjectPageProps = {
 };
 
 export function generateStaticParams() {
-  return getAllProjects().map((p) => ({ slug: p.slug }));
+  return getProjectSlugs().map((slug) => ({ slug }));
 }
 
 export async function generateMetadata({
@@ -68,10 +70,17 @@ export default async function ProjectDetailPage({ params }: ProjectPageProps) {
           </div>
         </div>
 
-        <div className="mx-auto max-w-3xl px-6 pb-16 sm:pb-20">
+        <div className="mx-auto max-w-3xl px-6">
           <div className="flex flex-wrap items-center gap-3">
             <StatusBadge variant="project" status={project.status} />
-            <span className="font-mono text-sm text-zinc-500">{project.year}</span>
+            <span className="font-mono text-sm text-zinc-500">
+              {project.year}
+            </span>
+            {project.playUrl ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-xs font-medium text-sky-200/90">
+                ▶ Playable here
+              </span>
+            ) : null}
           </div>
           <h1 className="mt-5 text-4xl font-semibold tracking-tight sm:text-5xl">
             {project.name}
@@ -90,31 +99,50 @@ export default async function ProjectDetailPage({ params }: ProjectPageProps) {
               </span>
             ))}
           </div>
+        </div>
 
-          <div className="mt-12 border-t border-zinc-800/80 pt-10">
-            <h2 className="text-xs font-semibold uppercase tracking-[0.2em] text-zinc-500">
-              Overview
+        {project.playUrl ? (
+          <section className="mx-auto max-w-5xl px-6 pt-12">
+            <h2 className="mb-4 text-xs font-semibold uppercase tracking-[0.2em] text-zinc-500">
+              Play it
             </h2>
-            <p className="mt-4 whitespace-pre-wrap text-base leading-relaxed text-zinc-300">
-              {project.fullDescription}
-            </p>
-          </div>
+            <ProjectPlayer
+              src={project.playUrl}
+              title={project.name}
+              aspect={project.playAspect}
+            />
+          </section>
+        ) : null}
 
-          <div className="mt-12">
-            <h2 className="text-xs font-semibold uppercase tracking-[0.2em] text-zinc-500">
-              Stack
-            </h2>
-            <ul className="mt-4 flex flex-wrap gap-2">
-              {project.techStack.map((tech) => (
-                <li
-                  key={tech}
-                  className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-sm text-zinc-300"
-                >
-                  {tech}
-                </li>
-              ))}
-            </ul>
-          </div>
+        <div className="mx-auto max-w-3xl px-6 pb-16 sm:pb-20">
+          {project.body.trim() ? (
+            <div className="mt-12 border-t border-zinc-800/80 pt-10">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.2em] text-zinc-500">
+                Overview
+              </h2>
+              <div className="note-mdx mt-4">
+                <MDXContent source={project.body} />
+              </div>
+            </div>
+          ) : null}
+
+          {project.techStack.length > 0 ? (
+            <div className="mt-12">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.2em] text-zinc-500">
+                Stack
+              </h2>
+              <ul className="mt-4 flex flex-wrap gap-2">
+                {project.techStack.map((tech) => (
+                  <li
+                    key={tech}
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-sm text-zinc-300"
+                  >
+                    {tech}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
 
           {project.links.length > 0 ? (
             <div className="mt-12">

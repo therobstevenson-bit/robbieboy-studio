@@ -1,4 +1,4 @@
-import type { ProjectStatus } from "@/data/projects";
+import type { ProjectStatus } from "@/lib/projects";
 
 const projectStyles: Record<
   ProjectStatus,

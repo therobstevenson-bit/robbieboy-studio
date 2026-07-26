@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cave Digger — an ASCII dig-'em-up</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin:0; padding:0; height:100%;
+    background:#05050a; color:#8a8fa6;
+    font-family:"Consolas","DejaVu Sans Mono","Courier New",monospace;
+  }
+  body {
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100vh; gap:12px; padding:16px 8px; box-sizing:border-box;
+  }
+  .masthead { letter-spacing:3px; font-size:13px; text-transform:uppercase; color:#5b6078; user-select:none; }
+  .screen {
+    position:relative; display:inline-block; padding:18px; border-radius:16px;
+    background:linear-gradient(160deg,#16161f,#0a0a12);
+    box-shadow:0 20px 60px rgba(0,0,0,.7), inset 0 0 2px rgba(255,255,255,.08);
+    max-width:100%;
+  }
+  canvas { display:block; border-radius:8px; background:#000; max-width:100%; height:auto; }
+  .screen.crt canvas { filter:brightness(1.13) blur(0.4px); }
+  .overlay { position:absolute; inset:18px; border-radius:8px; pointer-events:none; }
+  .screen:not(.crt) .overlay { display:none; }
+  .overlay.scan {
+    background:repeating-linear-gradient(to bottom,
+      rgba(0,0,0,0) 0px, rgba(0,0,0,0) 1.5px, rgba(0,0,0,.22) 1.5px, rgba(0,0,0,.22) 3px);
+    mix-blend-mode:multiply;
+  }
+  .overlay.vig { background:radial-gradient(ellipse 75% 75% at center, rgba(0,0,0,0) 52%, rgba(0,0,0,.55) 100%); }
+  .overlay.glow { animation:flicker 6s infinite steps(60); opacity:.04; background:#fff; }
+  @keyframes flicker { 0%,97%{opacity:.03} 98%{opacity:.09} 99%{opacity:.02} 100%{opacity:.05} }
+  .footer { font-size:12px; letter-spacing:1px; color:#4d5268; user-select:none; text-align:center; line-height:1.6; }
+  .footer b { color:#7f85a0; font-weight:normal; }
+</style>
+</head>
+<body>
+  <div class="masthead">◈ Cave Digger ◈</div>
+  <div class="screen crt" id="screen">
+    <canvas id="game" width="900" height="680"></canvas>
+    <div class="overlay glow"></div>
+    <div class="overlay scan"></div>
+    <div class="overlay vig"></div>
+  </div>
+  <div class="footer">
+    Dig with <b>WASD / arrows</b> · push <b>●</b> boulders sideways · grab <b>♦</b> to open the exit ·
+    &nbsp; <b>P</b> pause · <b>T</b> theme · <b>C</b> CRT · <b>M</b> mute
+  </div>
+
+<script>
+"use strict";
+(function () {
+  /* ------------------------------------------------------------------ *
+   *  CAVE DIGGER — a Boulder-Dash-style dig-'em-up.
+   *  Tunnel through soil for gems; boulders fall when you dig out their
+   *  support and crush anything below — including you.
+   * ------------------------------------------------------------------ */
+
+  const COLS = 60, ROWS = 34, CW = 15, CH = 20;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  canvas.width = COLS*CW; canvas.height = ROWS*CH;
+
+  // The cave grid sits below a two-row HUD.
+  const GW = COLS, GH = ROWS-2, GOY = 2;
+
+  // ---- Themes ------------------------------------------------------
+  const THEMES = {
+    color: { name:'Color', useEnt:true, bg:'#08080e',
+      ramp:{ hi:'#d8dcf0', accent:'#ffd24d', mid:'#9aa0b8', dim:'#565b74', faint:'#2c2f3e' } },
+    green: { name:'Green Phosphor', useEnt:false, bg:'#020d05',
+      ramp:{ hi:'#c4ffd0', accent:'#ecffd6', mid:'#33d456', dim:'#178a34', faint:'#0b4a1e' } },
+    amber: { name:'Amber Phosphor', useEnt:false, bg:'#0d0700',
+      ramp:{ hi:'#ffe0a6', accent:'#fff0c8', mid:'#e39a2a', dim:'#9a6212', faint:'#4c3008' } },
+  };
+  const ORDER = ['color','green','amber'];
+  const C = { dirt:'#7a5c3a', wall:'#6a6a7a', rock:'#b8b8c8', gem:'#6fe0ff', player:'#ffe14d',
+              enemy:'#ff5a5a', exit:'#ffd24d', exitLock:'#7a6030',
+              hi:'#d8dcf0', mid:'#9aa0b8', dim:'#4a4f66', accent:'#ffd24d', good:'#7fe0a0', bad:'#ff5a5a' };
+
+  const store = {
+    get(k,d){ try{ const v=localStorage.getItem(k); return v===null?d:v; }catch(e){ return d; } },
+    set(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
+  };
+  let themeKey = THEMES[store.get('cave_theme','color')] ? store.get('cave_theme','color') : 'color';
+  let crt = store.get('cave_crt','1')==='1';
+  const theme = () => THEMES[themeKey];
+  function applyCrt(){ document.getElementById('screen').classList.toggle('crt', crt); }
+  applyCrt();
+  function col(c, tone){ const t=theme(); return (t.useEnt && c) ? c : t.ramp[tone||'mid']; }
+
+  // ---- Sound -------------------------------------------------------
+  const AC = (typeof AudioContext!=='undefined') ? AudioContext
+           : (typeof webkitAudioContext!=='undefined') ? webkitAudioContext : null;
+  let muted = store.get('cave_mute','0')==='1', actx=null;
+  function ac(){ if(!AC) return null; if(!actx){ try{ actx=new AC(); }catch(e){ return null; } }
+    if(actx.state==='suspended'&&actx.resume) actx.resume(); return actx; }
+  function beep(f,dur,type,gain,slide){
+    if(muted) return; const a=ac(); if(!a) return;
+    const t0=a.currentTime, o=a.createOscillator(), g=a.createGain();
+    o.type=type||'square'; o.frequency.setValueAtTime(f,t0);
+    if(slide) o.frequency.exponentialRampToValueAtTime(slide,t0+dur);
+    g.gain.setValueAtTime(gain||0.04,t0); g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+    o.connect(g); g.connect(a.destination); o.start(t0); o.stop(t0+dur);
+  }
+  function arp(fs,nd,type,gain){
+    if(muted) return; const a=ac(); if(!a) return;
+    for(let i=0;i<fs.length;i++){ const t0=a.currentTime+i*nd, o=a.createOscillator(), g=a.createGain();
+      o.type=type||'square'; o.frequency.setValueAtTime(fs[i],t0);
+      g.gain.setValueAtTime(gain||0.045,t0); g.gain.exponentialRampToValueAtTime(0.0001,t0+nd);
+      o.connect(g); g.connect(a.destination); o.start(t0); o.stop(t0+nd); }
+  }
+  const nowMs = () => (typeof performance!=='undefined'&&performance.now) ? performance.now() : Date.now();
+  const gates = {};
+  const gated=(k,ms,fn)=>{ const n=nowMs(); if(!gates[k]||n-gates[k]>ms){ gates[k]=n; fn(); } };
+  const sDig  = () => gated('dig',45,()=>beep(90+Math.random()*40,0.03,'square',0.02));
+  const sGem  = () => beep(880+Math.random()*140,0.07,'triangle',0.05,1300);
+  const sPush = () => beep(70,0.09,'sawtooth',0.05,50);
+  const sRoll = () => gated('roll',70,()=>beep(120+Math.random()*30,0.04,'square',0.02,80));
+  const sLand = () => gated('land',60,()=>beep(70,0.10,'sine',0.06,40));
+  const sOpen = () => arp([523,659,784,1047],0.09,'square',0.05);
+  const sClear= () => arp([392,523,659,784,1047,1319],0.10,'square',0.06);
+  const sDeath= () => arp([200,150,110,80],0.16,'sawtooth',0.07);
+  const sBug  = () => beep(300,0.09,'square',0.04,90);
+  const sTick = () => beep(1200,0.04,'square',0.035);
+  const sStart= () => arp([330,440,554,660],0.07,'square',0.05);
+  const sMagic = () => arp([392,494,587,740],0.07,'triangle',0.05);
+  const sMagic2= () => gated('mw',40,()=>beep(1046+Math.random()*220,0.06,'triangle',0.045,1500));
+
+  // ---- Seeded RNG (so a retried level is the same cave) -------------
+  function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a);
+    t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+  let rng = Math.random;
+  const ri = (a,b)=>a+Math.floor(rng()*(b-a+1));
+
+  // ---- State -------------------------------------------------------
+  // grid codes: ' ' empty · '.' dirt · '#' wall · 'o' boulder · '*' gem · 'E' exit
+  let state='title', grid, fallFlag, player, enemies, exit=null, W=GW, H=GH;
+  let level=1, lives=3, score=0, gems=0, quota=0, exitOpen=false, timeLeft=0, timeLimit=0, baseSeed=1;
+  let deathCause='', flash={txt:'',t:0}, shake=0, fx=[], tickAcc=0, tickN=0, msgTimer=0, moveTimer=0;
+  let best=loadBest();
+  let magicState='none', magicTimer=0, magicCells=[], combo=0, comboTimer=0;
+  const MAGIC_TIME=12;
+  const TICK=0.09, MOVE_REPEAT=0.075;   // physics tick rate; held-key move cadence
+
+  function loadBest(){ const d={level:1,score:0,runs:0};
+    try{ const s=localStorage.getItem('cave_best'); if(s) Object.assign(d,JSON.parse(s)); }catch(e){} return d; }
+  function saveBest(){ try{ localStorage.setItem('cave_best', JSON.stringify(best)); }catch(e){} }
+
+  const inb=(x,y)=>x>=0&&y>=0&&x<W&&y<H;
+  const enemyAt=(x,y)=>enemies.find(e=>e.x===x&&e.y===y);
+  const playerAt=(x,y)=>player.x===x&&player.y===y;
+  const fmtTime=s=>Math.floor(s/60)+':'+String(Math.max(0,Math.floor(s%60))).padStart(2,'0');
+
+  // ---- Level generation --------------------------------------------
+  function genLevel(){
+    rng = mulberry32((baseSeed ^ Math.imul(level,0x9E3779B9))>>>0);
+    grid = Array.from({length:H},()=>new Array(W).fill('.'));
+    fallFlag = Array.from({length:H},()=>new Array(W).fill(false));
+    for(let x=0;x<W;x++){ grid[0][x]='#'; grid[H-1][x]='#'; }
+    for(let y=0;y<H;y++){ grid[y][0]='#'; grid[y][W-1]='#'; }
+    // a few interior steel outcrops for character
+    for(let i=0;i<6+level;i++){ const x=ri(2,W-3), y=ri(2,H-3), w=ri(1,3), h=ri(1,2);
+      for(let yy=y;yy<Math.min(H-1,y+h);yy++) for(let xx=x;xx<Math.min(W-1,x+w);xx++) grid[yy][xx]='#'; }
+
+    player={x:2,y:2};
+    for(let y=1;y<=3;y++) for(let x=1;x<=4;x++) grid[y][x]=' ';   // safe start pocket
+
+    quota = 6 + level*2;
+    const nGems = quota + 6 + level;
+    const area=(W-2)*(H-2);
+    const nRocks = Math.floor(area*(0.11+level*0.006));
+
+    const safe=(x,y)=> (x<=4 && y<=3);       // never bury the start
+    const put=(ch,n)=>{ let placed=0,tries=0;
+      while(placed<n && tries<n*40){ tries++;
+        const x=ri(1,W-2), y=ri(1,H-2);
+        if(grid[y][x]==='.' && !safe(x,y)){ grid[y][x]=ch; placed++; } }
+      return placed; };
+    put('o', nRocks);
+    put('*', nGems);
+
+    // exit, down and to the right, revealed but locked
+    let ex=W-3, ey=H-3;
+    while(grid[ey][ex]==='#'){ ex--; if(ex<5){ ex=W-3; ey--; } }
+    grid[ey][ex]='E'; exit={x:ex,y:ey};
+
+    // enemies patrol carved pockets
+    enemies=[];
+    const nEnemies=Math.min(5, Math.floor(level/2));
+    for(let i=0;i<nEnemies;i++){
+      const cx=ri(6,W-4), cy=ri(4,H-4);
+      if(safe(cx,cy)) continue;
+      for(let yy=cy-1;yy<=cy+1;yy++) for(let xx=cx-1;xx<=cx+1;xx++)
+        if(inb(xx,yy)&&grid[yy][xx]!=='#') grid[yy][xx]=' ';
+      enemies.push({x:cx,y:cy,dir:ri(0,3)});
+    }
+
+    // a MAGIC WALL from level 2 on: feed boulders through it and they emerge as gems
+    magicCells=[]; magicState='none'; magicTimer=0; combo=0; comboTimer=0;
+    if(level>=2){
+      const mw=ri(3,5), my=ri(Math.floor(H*0.5), Math.floor(H*0.66)), mx=ri(6, W-6-mw);
+      let okp = my-2>=1 && my+2<=H-2;
+      for(let x=mx;x<mx+mw;x++){ if(safe(x,my) || (exit&&exit.x===x&&exit.y===my)) okp=false; }
+      if(okp){
+        for(let x=mx;x<mx+mw;x++){
+          grid[my][x]='M'; magicCells.push({x,y:my});
+          grid[my+1][x]=' ';      // catch space — gems emerge here
+          grid[my+2][x]='.';      // dirt floor to catch them
+          grid[my-1][x]='.';      // dig this to release the feed
+          grid[my-2][x]='o';      // a boulder waiting to be fed through
+        }
+        magicState='dormant';
+      }
+    }
+
+    gems=0; exitOpen=false; timeLimit=Math.max(55, 150-level*6); timeLeft=timeLimit;
+    caveDirty=true;
+    flashMsg('LEVEL '+level, 1.2);
+  }
+
+  function newGame(){ level=1; lives=3; score=0; baseSeed=(Math.floor(Math.random()*1e9))>>>0;
+    genLevel(); state='play'; sStart(); }
+  function toTitle(){ state='title'; }
+  function flashMsg(t,dur){ flash={txt:t, t:dur||1.0}; }
+  function shakeAdd(a){ shake=Math.min(7,shake+a); }
+  function spark(x,y,color,n){ n=n||5; for(let i=0;i<n;i++){ const a=rng()*6.2832, s=2+rng()*4;
+    fx.push({x:x+0.5,y:y+0.5,vx:Math.cos(a)*s,vy:Math.sin(a)*s,color,life:0.3+rng()*0.2,max:0.5}); } }
+
+  // ---- Player action -----------------------------------------------
+  const DIRV={up:[0,-1],down:[0,1],left:[-1,0],right:[1,0]};
+  function tryMove(dir){
+    const [dx,dy]=DIRV[dir]; const nx=player.x+dx, ny=player.y+dy;
+    if(!inb(nx,ny)) return;
+    if(enemyAt(nx,ny)){ killPlayer('caught'); return; }
+    const c=grid[ny][nx];
+    if(c==='#') return;
+    if(c==='E'){ if(exitOpen) levelClear(); return; }
+    if(c==='.'){ grid[ny][nx]=' '; player.x=nx; player.y=ny; caveDirty=true; sDig(); return; }
+    if(c===' '){ player.x=nx; player.y=ny; return; }
+    if(c==='*'){ grid[ny][nx]=' '; player.x=nx; player.y=ny; caveDirty=true; collectGem(nx,ny); return; }
+    if(c==='o'){                                   // push boulders sideways only
+      if(dy===0){ const bx=nx+dx;
+        if(inb(bx,ny) && grid[ny][bx]===' ' && !enemyAt(bx,ny)){
+          grid[ny][bx]='o'; fallFlag[ny][bx]=false; grid[ny][nx]=' ';
+          player.x=nx; player.y=ny; caveDirty=true; sPush();
+        } }
+    }
+  }
+  function collectGem(x,y){
+    if(comboTimer>0) combo++; else combo=1;
+    comboTimer=1.3;
+    const pts=25*combo;
+    gems++; score+=pts; spark(x,y,col(C.gem,'accent'),6); sGem();
+    if(combo>=3) flashMsg('COMBO ×'+combo, 0.7);
+    if(gems>=quota && !exitOpen){ exitOpen=true; sOpen(); shakeAdd(2); flashMsg('THE EXIT IS OPEN!',1.6); }
+  }
+
+  // ---- Enemies (left-hand wall-huggers) ----------------------------
+  const EDX=[0,1,0,-1], EDY=[-1,0,1,0];   // up, right, down, left
+  function stepEnemies(){
+    for(const e of enemies){
+      const order=[(e.dir+3)%4, e.dir, (e.dir+1)%4, (e.dir+2)%4];
+      for(const d of order){
+        const nx=e.x+EDX[d], ny=e.y+EDY[d];
+        if(!inb(nx,ny)) continue;
+        if(playerAt(nx,ny)){ killPlayer('caught'); return; }
+        if(grid[ny][nx]===' ' && !enemyAt(nx,ny)){ e.x=nx; e.y=ny; e.dir=d; break; }
+      }
+    }
+  }
+
+  // ---- Physics: gravity, rolling, crushing -------------------------
+  function stepPhysics(){
+    const moved = Array.from({length:H},()=>new Array(W).fill(false));
+    let ch=false;
+    for(let y=H-2;y>=1;y--){
+      for(let x=1;x<W-1;x++){
+        const c=grid[y][x];
+        if((c!=='o' && c!=='*') || moved[y][x]) continue;
+        const below=grid[y+1][x], wasFalling=fallFlag[y][x];
+        if(below===' '){
+          if(playerAt(x,y+1)){ if(wasFalling){ killPlayer('crushed'); } fallFlag[y][x]=false; continue; }
+          const eb=enemyAt(x,y+1);
+          if(eb){ if(wasFalling){ // drop a boulder on a bug -> it becomes a gem
+                    enemies.splice(enemies.indexOf(eb),1); grid[y+1][x]='*'; ch=true; spark(x,y+1,col(C.enemy,'hi'),8);
+                    sBug(); shakeAdd(1.5); }
+                  fallFlag[y][x]=false; continue; }
+          grid[y][x]=' '; grid[y+1][x]=c; fallFlag[y+1][x]=true; moved[y+1][x]=true; ch=true; sRoll();
+        } else if(below==='o'||below==='*'||below==='#'){   // may roll off rounded/steel
+          if(rollTo(x,y,-1)){ moved[y][x-1]=true; ch=true; }
+          else if(rollTo(x,y,1)){ moved[y][x+1]=true; ch=true; }
+          else { if(wasFalling){ sLand(); shakeAdd(0.6); } fallFlag[y][x]=false; }
+        } else if(below==='M'){                             // the magic wall
+          if(magicState==='dead'){ if(wasFalling){ sLand(); } fallFlag[y][x]=false; }
+          else {
+            if(magicState==='dormant'){ magicState='active'; magicTimer=MAGIC_TIME; sMagic(); shakeAdd(1); flashMsg('THE MAGIC WALL AWAKENS!',1.6); }
+            const ty=y+2;
+            if(inb(x,ty) && grid[ty][x]===' ' && !playerAt(x,ty) && !enemyAt(x,ty)){
+              grid[y][x]=' '; grid[ty][x]=(c==='o'?'*':'o'); fallFlag[ty][x]=true; moved[ty][x]=true; ch=true; sMagic2();
+            } else fallFlag[y][x]=false;
+          }
+        } else {                                            // dirt / exit: rest
+          if(wasFalling){ sLand(); }
+          fallFlag[y][x]=false;
+        }
+      }
+    }
+    if(ch) caveDirty=true;
+  }
+  function rollTo(x,y,dir){
+    const sx=x+dir;
+    if(grid[y][sx]===' ' && grid[y+1][sx]===' ' &&
+       !playerAt(sx,y) && !playerAt(sx,y+1) && !enemyAt(sx,y) && !enemyAt(sx,y+1)){
+      const c=grid[y][x]; grid[y][x]=' '; grid[y][sx]=c; fallFlag[y][sx]=true; sRoll(); return true;
+    }
+    return false;
+  }
+
+  // ---- Outcomes ----------------------------------------------------
+  function killPlayer(cause){
+    if(state!=='play') return;
+    lives--; deathCause=cause; state='dead'; shake=0; shakeAdd(6); sDeath();
+    spark(player.x,player.y,col(C.player,'hi'),12);
+  }
+  function levelClear(){
+    const bonus=Math.round(timeLeft)*5 + level*100;
+    score+=bonus; state='cleared'; sClear();
+    flashMsg('LEVEL CLEAR  +'+bonus,2);
+    if(level>best.level){ best.level=level; }
+    if(score>best.score){ best.score=score; }
+    saveBest();
+  }
+  function toGameOver(){
+    state='gameover'; best.runs=(best.runs||0)+1;
+    if(level>best.level) best.level=level;
+    if(score>best.score) best.score=score;
+    saveBest();
+  }
+
+  // ---- World tick --------------------------------------------------
+  const held=[];
+  function stepWorld(){
+    if(state!=='play') return;
+    tickN++;
+    stepPhysics();
+    if(state!=='play') return;
+    if(tickN%2===0) stepEnemies();
+    if(state!=='play') return;
+    if(magicState==='active'){ magicTimer-=TICK; if(magicTimer<=0){ magicState='dead'; magicTimer=0; flashMsg('the magic wall goes cold…',1.0); } }
+    timeLeft-=TICK;
+    if(timeLeft<=10 && Math.ceil(timeLeft)!==Math.ceil(timeLeft+TICK)) sTick();
+    if(timeLeft<=0){ timeLeft=0; killPlayer('time'); }
+  }
+  function updateFx(dt){
+    if(shake>0) shake=Math.max(0,shake-dt*9);
+    if(flash.t>0) flash.t-=dt;
+    if(comboTimer>0){ comboTimer-=dt; if(comboTimer<=0) combo=0; }
+    for(let i=fx.length-1;i>=0;i--){ const f=fx[i]; f.life-=dt; f.x+=f.vx*dt; f.y+=f.vy*dt; if(f.life<=0) fx.splice(i,1); }
+  }
+
+  // ---- Render ------------------------------------------------------
+  const px=x=>x*CW+CW/2, py=y=>y*CH+CH/2;
+  const FONT='bold '+Math.round(CH*0.82)+'px "Consolas","DejaVu Sans Mono","Courier New",monospace';
+  function gly(tctx,ch,gx,gy,color){ tctx.fillStyle=color; tctx.fillText(ch, px(gx), py(gy+GOY)); }
+  function glyph(ch,gx,gy,color){ ctx.fillStyle=color; ctx.fillText(ch, px(gx), py(gy+GOY)); }
+  function text(cx,cy,s,color){ ctx.fillStyle=color; for(let i=0;i<s.length;i++) ctx.fillText(s[i], px(cx+i), py(cy)); }
+
+  // Offscreen cache for the static cave tiles — re-rendered only when the grid
+  // changes, so idle frames are cheap. This is what removes the occasional stutter.
+  let caveCanvas=null, caveCtx=null, caveDirty=true;
+  try{ if(typeof document!=='undefined' && document.createElement){
+    caveCanvas=document.createElement('canvas'); caveCanvas.width=canvas.width; caveCanvas.height=canvas.height;
+    caveCtx=caveCanvas.getContext('2d');
+  } }catch(e){ caveCtx=null; }
+  function drawTiles(tctx){
+    tctx.font=FONT; tctx.textAlign='center'; tctx.textBaseline='middle';
+    for(let y=0;y<H;y++) for(let x=0;x<W;x++){
+      const c=grid[y][x];
+      if(c==='.') gly(tctx,'▒',x,y, col(C.dirt,'dim'));
+      else if(c==='#') gly(tctx,'█',x,y, col(C.wall,'mid'));
+      else if(c==='o') gly(tctx,'●',x,y, col(C.rock,'mid'));
+      else if(c==='*') gly(tctx,'♦',x,y, col(C.gem,'accent'));
+      // ' ', 'E' and 'M' animate, so they're drawn live each frame
+    }
+  }
+  function drawDynamicCave(){
+    if(exit){ if(exitOpen){ const on=Math.floor(nowMs()/180)%2===0; glyph('E',exit.x,exit.y, col(C.exit,on?'hi':'accent')); }
+              else glyph('E',exit.x,exit.y, col(C.exitLock,'faint')); }
+    for(const m of magicCells){
+      let color;
+      if(magicState==='active'){ const on=Math.floor(nowMs()/110)%2===0; color=col(on?'#9affff':'#c07adf','accent'); }
+      else if(magicState==='dead') color=col(C.wall,'dim');
+      else color=col('#b06ad0','mid');
+      glyph('▓',m.x,m.y,color);
+    }
+  }
+  function render(){
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.fillStyle=theme().bg; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.font='bold '+Math.round(CH*0.82)+'px "Consolas","DejaVu Sans Mono","Courier New",monospace';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    if(shake>0) ctx.translate((rng()*2-1)*shake,(rng()*2-1)*shake);
+
+    if(state==='title'){ drawTitle(); ctx.setTransform(1,0,0,1,0,0); return; }
+
+    drawHud();
+    if(caveCtx){ if(caveDirty){ caveCtx.clearRect(0,0,caveCanvas.width,caveCanvas.height); drawTiles(caveCtx); caveDirty=false; } ctx.drawImage(caveCanvas,0,0); }
+    else drawTiles(ctx);
+    drawDynamicCave();
+    for(const f of fx){ ctx.globalAlpha=Math.max(0,f.life/f.max); glyph('∙',Math.round(f.x-0.5),Math.round(f.y-0.5),f.color); ctx.globalAlpha=1; }
+    for(const e of enemies) glyph('ö',e.x,e.y, col(C.enemy,'hi'));
+    glyph('@',player.x,player.y, col(C.player,'hi'));
+
+    if(flash.t>0){ const s=flash.txt; text(Math.floor((COLS-s.length)/2), GOY+2, s, col(C.accent,'accent')); }
+    if(state==='dead') drawDead();
+    if(state==='cleared') drawCleared();
+    if(state==='gameover') drawGameOver();
+    if(state==='paused') drawBanner('P A U S E D','press P to resume', C.accent);
+    if(state==='help') drawHelp();
+    ctx.setTransform(1,0,0,1,0,0);
+  }
+  function drawHud(){
+    text(1,0,'CAVE DIGGER', col(C.accent,'accent'));
+    text(14,0,'LV '+level, col(C.hi,'hi'));
+    text(20,0,'♦ '+gems+'/'+quota, col(exitOpen?C.good:C.gem, exitOpen?'hi':'accent'));
+    const tc = timeLeft<=10 ? C.bad : C.hi;
+    text(30,0,'⏱ '+fmtTime(timeLeft), col(tc,'hi'));
+    text(39,0,'♥'.repeat(Math.max(0,lives)), col(C.bad,'hi'));
+    text(48,0,'SCORE '+score, col(C.mid,'mid'));
+    if(combo>1) text(56,0,'×'+combo, col(C.accent,'accent'));
+    if(magicState==='active') text(1,1,'⚡ MAGIC WALL LIT '+Math.ceil(magicTimer)+'s — drop boulders through it for ♦!', col('#9affff','accent'));
+    else if(!exitOpen) text(1,1,'Collect '+(quota-gems)+' more ♦ to open the exit  ⟦E⟧', col(C.dim,'dim'));
+    else text(1,1,'Reach the flashing exit ⟦E⟧ — before the clock runs out!', col(C.good,'hi'));
+  }
+  function panel(x0,y0,x1,y1,color){
+    ctx.fillStyle='rgba(0,0,0,0.90)'; ctx.fillRect(x0*CW,y0*CH,(x1-x0+1)*CW,(y1-y0+1)*CH);
+    ctx.fillStyle=color;
+    const put=(ch,x,y)=>ctx.fillText(ch,px(x),py(y));
+    put('┌',x0,y0); put('┐',x1,y0); put('└',x0,y1); put('┘',x1,y1);
+    for(let x=x0+1;x<x1;x++){ put('─',x,y0); put('─',x,y1); }
+    for(let y=y0+1;y<y1;y++){ put('│',x0,y); put('│',x1,y); }
+  }
+  function centerLines(lines, titleColor, title){
+    const w=Math.max(title.length, ...lines.map(l=>l.length))+8;
+    const h=lines.length+4, x0=Math.floor((COLS-w)/2), y0=Math.floor((ROWS-h)/2);
+    panel(x0,y0,x0+w-1,y0+h-1, col(titleColor,'accent'));
+    text(Math.floor((COLS-title.length)/2), y0+1, title, col(titleColor,'hi'));
+    for(let i=0;i<lines.length;i++){
+      const isScore=lines[i].indexOf('SCORE')>=0 || lines[i].indexOf('+')===0;
+      text(x0+4, y0+3+i, lines[i], col(isScore?C.accent:C.mid, isScore?'accent':'mid'));
+    }
+  }
+  function drawDead(){
+    const cause = deathCause==='caught' ? 'A creature caught you!' :
+                  deathCause==='time'   ? 'Out of time!' : 'Crushed by a boulder!';
+    centerLines([cause,'', (lives>0?('Lives left  '+lives):'No lives left…'),'',
+      (lives>0?'press ENTER to try this cave again':'press ENTER to end the run')], C.bad, deathCause==='time'?'T I M E   U P':'Y O U   D I E D');
+  }
+  function drawCleared(){
+    centerLines(['Cave '+level+' complete!','','Score   '+score,'','press ENTER for the next cave'], C.good, 'L E V E L   C L E A R');
+  }
+  function drawGameOver(){
+    centerLines(['Reached   cave '+level,'Final     SCORE '+score,'',
+      'best cave '+best.level+'   ·   best score '+best.score,'','press ENTER to return'], C.accent, 'G A M E   O V E R');
+  }
+  function drawBanner(t,s,color){
+    const w=Math.max(t.length,s.length)+8, x0=Math.floor((COLS-w)/2), y0=15;
+    panel(x0,y0,x0+w-1,y0+4, col(color,'accent'));
+    text(Math.floor((COLS-t.length)/2),y0+1,t, col(color,'hi'));
+    text(Math.floor((COLS-s.length)/2),y0+3,s, col(C.mid,'mid'));
+  }
+  function drawHelp(){
+    centerLines([
+      'Move / dig    WASD  or  arrow keys',
+      'Push a ● boulder by walking into it',
+      'sideways (with space beyond it).',
+      '',
+      'Dig out a boulder’s support and it',
+      'FALLS — a falling ● crushes bugs,',
+      'and you. You cannot push up or down.',
+      '',
+      'Collect ♦ to the quota; the exit ⟦E⟧',
+      'then flashes — reach it before ⏱ 0:00.',
+      '',
+      'Drop a ● on a ö bug to make a ♦.',
+      'Feed ● through a ▓ magic wall to get ♦',
+      '— but it only stays lit for a while.',
+      '',
+      'P pause   T theme   C CRT   M mute',
+      '',
+      'press any key to return',
+    ], C.accent, 'HOW TO PLAY');
+  }
+  function drawTitle(){
+    ctx.fillStyle=col(C.wall,'faint');
+    const put=(ch,x,y)=>ctx.fillText(ch,px(x),py(y));
+    for(let x=0;x<COLS;x++){ put('█',x,0); put('█',x,ROWS-1); }
+    for(let y=0;y<ROWS;y++){ put('█',0,y); put('█',COLS-1,y); }
+    const b='C A V E   D I G G E R';
+    text(Math.floor((COLS-b.length)/2),3,b, col(C.accent,'accent'));
+    const s='a subterranean ASCII dig-’em-up';
+    text(Math.floor((COLS-s.length)/2),5,s, col(C.mid,'dim'));
+    const info=[
+      '▒ Tunnel through the soil.  ♦ Gather gems.',
+      '● Boulders fall when you dig out their',
+      '   support — mind your head.',
+      'ö Bugs patrol the tunnels. Drop a ● on one',
+      '   and it becomes a ♦.',
+      '▓ Magic walls turn ● into ♦ while they’re lit.',
+      'E Fill the quota, then race to the exit.',
+    ];
+    for(let i=0;i<info.length;i++) text(Math.floor((COLS-44)/2),9+i,info[i], col(C.mid,'mid'));
+    const rec='best cave '+best.level+'   ·   best score '+best.score+'   ·   runs '+(best.runs||0);
+    text(Math.floor((COLS-rec.length)/2),18,rec, col(C.hi,'hi'));
+    const ctl='WASD / arrows dig      P pause   T theme   C CRT   M mute   ? help';
+    text(Math.floor((COLS-ctl.length)/2),21,ctl, col(C.dim,'dim'));
+    const go='press  ENTER  to descend';
+    text(Math.floor((COLS-go.length)/2),24,go, col(C.accent,'accent'));
+  }
+
+  // ---- Input -------------------------------------------------------
+  const MOVEK={ arrowup:'up', w:'up', arrowdown:'down', s:'down',
+                arrowleft:'left', a:'left', arrowright:'right', d:'right' };
+  function pushDir(dir){ const i=held.indexOf(dir); if(i>=0) held.splice(i,1); held.push(dir); }
+  window.addEventListener('keydown', e=>{
+    const k=e.key.toLowerCase();
+    if(k==='t'){ themeKey=ORDER[(ORDER.indexOf(themeKey)+1)%ORDER.length]; store.set('cave_theme',themeKey); caveDirty=true; e.preventDefault(); return; }
+    if(k==='c'){ crt=!crt; store.set('cave_crt',crt?'1':'0'); applyCrt(); e.preventDefault(); return; }
+    if(k==='m'){ muted=!muted; store.set('cave_mute',muted?'1':'0'); if(!muted) beep(880,0.06,'triangle',0.05); e.preventDefault(); return; }
+    if(state==='help'){ state='play'; e.preventDefault(); return; }
+    if(k==='?'||k==='/'){ if(state==='play'){ state='help'; } e.preventDefault(); return; }
+
+    if(MOVEK[k]){ if(state==='play'){ pushDir(MOVEK[k]); if(moveTimer<=0){ tryMove(MOVEK[k]); moveTimer=MOVE_REPEAT; } } e.preventDefault(); return; }
+    if(k==='enter'||k===' '){
+      if(state==='title') newGame();
+      else if(state==='cleared'){ level++; genLevel(); state='play'; }
+      else if(state==='dead'){ if(lives>0){ genLevel(); state='play'; } else toGameOver(); }
+      else if(state==='gameover') toTitle();
+      e.preventDefault(); return;
+    }
+    if(k==='p'){ state = state==='paused' ? 'play' : (state==='play'?'paused':state); e.preventDefault(); return; }
+  });
+  window.addEventListener('keyup', e=>{
+    const k=e.key.toLowerCase();
+    if(MOVEK[k]){ const i=held.indexOf(MOVEK[k]); if(i>=0) held.splice(i,1); e.preventDefault(); }
+  });
+  window.addEventListener('blur', ()=>{ held.length=0; });
+
+  // ---- Main loop ---------------------------------------------------
+  let lastT=nowMs();
+  function frame(t){
+    const dt=Math.min(0.05,(t-lastT)/1000)||0; lastT=t;
+    if(state==='play'){
+      // Movement is decoupled from the physics tick so a keypress responds instantly.
+      if(moveTimer>0) moveTimer-=dt;
+      if(held.length && moveTimer<=0){ tryMove(held[held.length-1]); moveTimer=MOVE_REPEAT; }
+      tickAcc+=dt; while(tickAcc>=TICK){ stepWorld(); tickAcc-=TICK; if(state!=='play') break; }
+    }
+    updateFx(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

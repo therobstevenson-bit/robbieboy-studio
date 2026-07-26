@@ -1,0 +1,819 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SWARM — an ASCII survivors game</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin:0; padding:0; height:100%;
+    background:#05050a; color:#8a8fa6;
+    font-family:"Consolas","DejaVu Sans Mono","Courier New",monospace;
+  }
+  body {
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100vh; gap:12px; padding:16px 8px; box-sizing:border-box;
+  }
+  .masthead { letter-spacing:3px; font-size:13px; text-transform:uppercase; color:#5b6078; user-select:none; }
+  .screen {
+    position:relative; display:inline-block; padding:18px; border-radius:16px;
+    background:linear-gradient(160deg,#16161f,#0a0a12);
+    box-shadow:0 20px 60px rgba(0,0,0,.7), inset 0 0 2px rgba(255,255,255,.08);
+    max-width:100%;
+  }
+  canvas { display:block; border-radius:8px; background:#000; max-width:100%; height:auto; }
+  /* CRT: a canvas-wide filter (cheap at 60fps) instead of per-glyph glow */
+  .screen.crt canvas { filter:brightness(1.13) blur(0.45px); }
+  .overlay { position:absolute; inset:18px; border-radius:8px; pointer-events:none; }
+  .screen:not(.crt) .overlay { display:none; }
+  .overlay.scan {
+    background:repeating-linear-gradient(to bottom,
+      rgba(0,0,0,0) 0px, rgba(0,0,0,0) 1.5px, rgba(0,0,0,.22) 1.5px, rgba(0,0,0,.22) 3px);
+    mix-blend-mode:multiply;
+  }
+  .overlay.vig { background:radial-gradient(ellipse 75% 75% at center, rgba(0,0,0,0) 52%, rgba(0,0,0,.55) 100%); }
+  .overlay.glow { animation:flicker 6s infinite steps(60); opacity:.04; background:#fff; }
+  @keyframes flicker { 0%,97%{opacity:.03} 98%{opacity:.09} 99%{opacity:.02} 100%{opacity:.05} }
+  .footer { font-size:12px; letter-spacing:1px; color:#4d5268; user-select:none; text-align:center; line-height:1.6; }
+  .footer b { color:#7f85a0; font-weight:normal; }
+</style>
+</head>
+<body>
+  <div class="masthead">◈ S W A R M ◈</div>
+  <div class="screen crt" id="screen">
+    <canvas id="game" width="936" height="680"></canvas>
+    <div class="overlay glow"></div>
+    <div class="overlay scan"></div>
+    <div class="overlay vig"></div>
+  </div>
+  <div class="footer">
+    Move <b>WASD / arrows</b> · Weapons fire themselves · <b>1 2 3</b> pick upgrade ·
+    <b>P</b> pause · &nbsp; <b>T</b> theme · <b>C</b> CRT · <b>M</b> mute
+  </div>
+
+<script>
+"use strict";
+(function () {
+  /* ------------------------------------------------------------------ *
+   *  SWARM — a real-time ASCII "survivors" game.
+   *  You never attack manually: you move, your weapons fire themselves,
+   *  and every level-up asks you to pick one of three upgrades.
+   * ------------------------------------------------------------------ */
+
+  // ---- Screen ------------------------------------------------------
+  const COLS = 72, ROWS = 34, CW = 13, CH = 20;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  canvas.width = COLS*CW; canvas.height = ROWS*CH;
+
+  // Arena bounds in (floating) cell coordinates. HUD occupies rows 0-2.
+  const AX0 = 1.2, AX1 = COLS-2.2, AY0 = 4.2, AY1 = ROWS-2.2;
+
+  // ---- Themes ------------------------------------------------------
+  const THEMES = {
+    color: { name:'Color', useEnt:true, bg:'#08080e',
+      ramp:{ hi:'#d8dcf0', accent:'#ffd24d', mid:'#9aa0b8', dim:'#565b74', faint:'#2c2f3e' } },
+    green: { name:'Green Phosphor', useEnt:false, bg:'#020d05',
+      ramp:{ hi:'#c4ffd0', accent:'#ecffd6', mid:'#33d456', dim:'#178a34', faint:'#0b4a1e' } },
+    amber: { name:'Amber Phosphor', useEnt:false, bg:'#0d0700',
+      ramp:{ hi:'#ffe0a6', accent:'#fff0c8', mid:'#e39a2a', dim:'#9a6212', faint:'#4c3008' } },
+  };
+  const ORDER = ['color','green','amber'];
+  const UI = { hi:'#d8dcf0', mid:'#9aa0b8', dim:'#4a4f66', accent:'#ffd24d',
+               good:'#7fe0a0', bad:'#ff5a5a', xp:'#8fe0ff', player:'#ffe14d' };
+
+  const store = {
+    get(k,d){ try{ const v=localStorage.getItem(k); return v===null?d:v; }catch(e){ return d; } },
+    set(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
+  };
+  let themeKey = THEMES[store.get('swarm_theme','color')] ? store.get('swarm_theme','color') : 'color';
+  let crt = store.get('swarm_crt','1')==='1';
+  const theme = () => THEMES[themeKey];
+  function applyCrt(){ document.getElementById('screen').classList.toggle('crt', crt); }
+  applyCrt();
+  // Explicit color in Color mode; phosphor intensity tone otherwise.
+  function col(c, tone){ const t=theme(); return (t.useEnt && c) ? c : t.ramp[tone||'mid']; }
+
+  // ---- Sound (procedural, no assets) -------------------------------
+  const AC = (typeof AudioContext!=='undefined') ? AudioContext
+           : (typeof webkitAudioContext!=='undefined') ? webkitAudioContext : null;
+  let muted = store.get('swarm_mute','0')==='1', actx = null;
+  function ac(){
+    if(!AC) return null;
+    if(!actx){ try{ actx = new AC(); }catch(e){ return null; } }
+    if(actx.state==='suspended' && actx.resume) actx.resume();
+    return actx;
+  }
+  function beep(f,dur,type,gain,slide){
+    if(muted) return; const a=ac(); if(!a) return;
+    const t0=a.currentTime, o=a.createOscillator(), g=a.createGain();
+    o.type=type||'square'; o.frequency.setValueAtTime(f,t0);
+    if(slide) o.frequency.exponentialRampToValueAtTime(slide,t0+dur);
+    g.gain.setValueAtTime(gain||0.04,t0); g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+    o.connect(g); g.connect(a.destination); o.start(t0); o.stop(t0+dur);
+  }
+  function arp(fs,nd,type,gain){
+    if(muted) return; const a=ac(); if(!a) return;
+    for(let i=0;i<fs.length;i++){
+      const t0=a.currentTime+i*nd, o=a.createOscillator(), g=a.createGain();
+      o.type=type||'square'; o.frequency.setValueAtTime(fs[i],t0);
+      g.gain.setValueAtTime(gain||0.045,t0); g.gain.exponentialRampToValueAtTime(0.0001,t0+nd);
+      o.connect(g); g.connect(a.destination); o.start(t0); o.stop(t0+nd);
+    }
+  }
+  // Throttle gates so a 200-enemy swarm can't machine-gun the speakers.
+  const gates = {};
+  function gated(key, ms, fn){ const n=now(); if(!gates[key] || n-gates[key]>ms){ gates[key]=n; fn(); } }
+  const sKill  = () => gated('kill', 60, ()=>beep(240+Math.random()*90,0.05,'square',0.028,140));
+  const sPick  = () => gated('pick', 55, ()=>beep(900+Math.random()*180,0.04,'triangle',0.03,1250));
+  const sHurt  = () => beep(150,0.18,'sawtooth',0.075,70);
+  const sNova  = () => gated('nova',120,()=>beep(520,0.28,'sine',0.05,110));
+  const sLevel = () => arp([392,523,659,880],0.085,'square',0.05);
+  const sPickUp= () => arp([660,880],0.07,'triangle',0.05);
+  const sDead  = () => arp([220,175,140,104],0.17,'sawtooth',0.07);
+  const sStart = () => arp([330,440,554,660],0.07,'square',0.05);
+  const sMove  = () => beep(520,0.03,'triangle',0.035,660);   // menu cursor tick
+  const sEvolve= () => arp([392,523,659,784,1047,1319],0.085,'square',0.06);
+  const sWarn  = () => arp([170,150,130],0.24,'sawtooth',0.07);
+  const sBossDie=() => arp([880,659,523,392,262],0.14,'square',0.075);
+
+  const now = () => (typeof performance!=='undefined'&&performance.now) ? performance.now() : Date.now();
+
+  // ---- Content -----------------------------------------------------
+  const WDEF = {
+    bolt:  { name:'Bolt', kind:'proj', max:8, glyph:'•', color:'#9fd0ff', speed:36,
+             cd:l=>Math.max(0.15, 0.72-l*0.06), dmg:l=>11+l*6, count:l=>1+Math.floor(l/2), pierce:l=>Math.floor(l/3),
+             blurb:'Auto-fires bolts at the nearest foe.' },
+    aura:  { name:'Aura', kind:'aura', max:8, glyph:'∘', color:'#7fe0a0', tick:0.28,
+             radius:l=>2.7+l*0.45, dmg:l=>5+l*4,
+             blurb:'Burns everything standing too close.' },
+    orbit: { name:'Orbiters', kind:'orbit', max:8, glyph:'◆', color:'#ffd24d', spin:2.6, tick:0.18,
+             count:l=>2+Math.floor(l/2), radius:l=>2.4+l*0.15, dmg:l=>9+l*5,
+             blurb:'Shards circle you, shredding on contact.' },
+    nova:  { name:'Nova', kind:'nova', max:8, glyph:'o', color:'#ff8fd0', grow:16,
+             cd:l=>Math.max(0.85, 3.4-l*0.32), dmg:l=>20+l*11, maxR:l=>5+l*1.3,
+             blurb:'Shockwave rings blast outward.' },
+    scythe:{ name:'Scythe', kind:'spread', max:8, glyph:'/', color:'#ff7a6a', speed:26, life:0.6,
+             cd:l=>Math.max(0.38, 1.45-l*0.13), dmg:l=>14+l*7, count:l=>3+l,
+             blurb:'Hurls a fan of blades around you.' },
+
+    // ---- Evolutions: max the weapon, hold the passive, claim the beast ----
+    storm:    { name:'STORM', kind:'proj', max:1, evolved:true, glyph:'↯', color:'#bfe4ff', speed:44,
+                cd:()=>0.10, dmg:()=>38, count:()=>4, pierce:()=>3,
+                blurb:'An unending barrage of lightning.' },
+    inferno:  { name:'INFERNO', kind:'aura', max:1, evolved:true, glyph:'≈', color:'#ffb04a', tick:0.20,
+                radius:()=>6.6, dmg:()=>30,
+                blurb:'A roaring firestorm engulfs you.' },
+    maelstrom:{ name:'MAELSTROM', kind:'orbit', max:1, evolved:true, glyph:'✦', color:'#ffe98a', tick:0.10,
+                count:()=>9, radius:()=>4.3, dmg:()=>44,
+                blurb:'A cyclone of shards tears all nearby.' },
+    cataclysm:{ name:'CATACLYSM', kind:'nova', max:1, evolved:true, glyph:'O', color:'#ff9ae6', grow:22,
+                cd:()=>0.95, dmg:()=>105, maxR:()=>14,
+                blurb:'World-ending rings sweep the field.' },
+    reaper:   { name:'REAPER', kind:'spread', max:1, evolved:true, glyph:'‡', color:'#ff6a8a', speed:22, life:1.2,
+                cd:()=>0.48, dmg:()=>58, count:()=>10, pierce:()=>4,
+                blurb:'Endless blades reap everything.' },
+  };
+  // base weapon (maxed) + passive at this level  ->  evolution
+  const EVOLVE = {
+    bolt:   { passive:'haste',  need:3, into:'storm' },
+    aura:   { passive:'vigor',  need:3, into:'inferno' },
+    orbit:  { passive:'swift',  need:3, into:'maelstrom' },
+    nova:   { passive:'power',  need:3, into:'cataclysm' },
+    scythe: { passive:'magnet', need:3, into:'reaper' },
+  };
+  const PDEF = {
+    vigor: { name:'Vigor',  max:6, blurb:'+18 max HP, and heal for it' },
+    power: { name:'Power',  max:6, blurb:'+12% weapon damage' },
+    haste: { name:'Haste',  max:6, blurb:'-8% weapon cooldown' },
+    swift: { name:'Swift',  max:6, blurb:'+9% movement speed' },
+    magnet:{ name:'Magnet', max:5, blurb:'+35% pickup radius' },
+    regen: { name:'Regen',  max:5, blurb:'+0.6 HP regenerated per second' },
+  };
+  // ch  name        hp  spd  dmg xp color      unlock(s)
+  const EDEF = [
+    ['z','shambler',  16, 3.6,  6, 1, '#8a9a6a',   0],
+    ['r','scurrier',   9, 7.0,  5, 1, '#a98f6b',  20],
+    ['g','ghoul',     30, 4.4,  9, 2, '#6fae4a',  50],
+    ['x','crawler',   22, 5.6,  8, 2, '#b06ad0',  85],
+    ['S','brute',     80, 3.0, 15, 5, '#ff7a2c', 125],
+    ['w','wisp',      26, 8.2,  9, 3, '#8fe0ff', 165],
+    ['D','devourer', 150, 3.6, 20,10, '#ff5a3c', 215],
+  ];
+  const MAX_ENEMIES = 280, MAX_WEAPONS = 5;
+
+  // ---- META: the Arsenal. Essence earned per run buys permanent power. ----
+  const MUP = [
+    { id:'vitality', name:'Vitality',  max:6, base:20, growth:1.55, blurb:'+15 max HP' },
+    { id:'ferocity', name:'Ferocity',  max:6, base:28, growth:1.70, blurb:'+8% weapon damage' },
+    { id:'alacrity', name:'Alacrity',  max:5, base:32, growth:1.75, blurb:'-6% weapon cooldown' },
+    { id:'fleet',    name:'Fleet',     max:5, base:24, growth:1.60, blurb:'+6% movement speed' },
+    { id:'lodestone',name:'Lodestone', max:4, base:18, growth:1.50, blurb:'+25% pickup radius' },
+    { id:'wisdom',   name:'Wisdom',    max:5, base:26, growth:1.65, blurb:'+12% XP gained' },
+    { id:'armory',   name:'Armory',    max:2, base:60, growth:2.20, blurb:'start with an extra weapon' },
+    { id:'revival',  name:'Revival',   max:2, base:90, growth:2.40, blurb:'survive one lethal blow' },
+  ];
+  const mCost = (u,l) => Math.round(u.base*Math.pow(u.growth,l));
+  // glyph name          hp  spd dmg  colour     — one every BOSS_EVERY seconds
+  const BOSSES = [
+    ['Ω','GOREHULK',    820, 2.6, 20, '#ff5a3c'],
+    ['Ψ','THE MAW',    1500, 2.9, 24, '#d05a7a'],
+    ['Θ','BONE TYRANT',2500, 3.0, 28, '#b0b0ff'],
+    ['Φ','VOID HERALD',3900, 3.2, 32, '#b06ad0'],
+    ['Ξ','THE END',    6200, 3.4, 38, '#ff3b6a'],
+  ];
+  const BOSS_EVERY = 90;
+
+  // ---- State -------------------------------------------------------
+  // Initialised up-front: the title screen ticks effects before any run starts.
+  let state='title', T=0, kills=0, player=null;
+  let enemies=[], projs=[], novas=[], gems=[], fx=[], shake=0;
+  let spawnTimer=0, surgeTimer=0, choices=[], choiceSel=0, orbAngle=0, lastT=0, best=loadBest();
+  let bossTimer=BOSS_EVERY, bossWarn=0, bossIndex=0, activeBoss=null;
+
+  function loadBest(){
+    const d={ time:0, kills:0, level:1, runs:0 };
+    try{ const s=localStorage.getItem('swarm_best'); if(s) Object.assign(d, JSON.parse(s)); }catch(e){}
+    return d;
+  }
+  function saveBest(){ try{ localStorage.setItem('swarm_best', JSON.stringify(best)); }catch(e){} }
+
+  function defaultMeta(){ const up={}; for(const u of MUP) up[u.id]=0; return { essence:0, up }; }
+  function loadMeta(){
+    const d=defaultMeta();
+    try{ const s=localStorage.getItem('swarm_meta'); if(s){ const o=JSON.parse(s);
+      d.essence=o.essence|0; if(o.up) for(const u of MUP) d.up[u.id]=o.up[u.id]|0; } }catch(e){}
+    return d;
+  }
+  function saveMeta(){ try{ localStorage.setItem('swarm_meta', JSON.stringify(meta)); }catch(e){} }
+  let meta=loadMeta(), shopSel=0, runBosses=0, runEssence=0;
+
+  const rnd=Math.random, ri=(a,b)=>a+Math.floor(rnd()*(b-a+1));
+  const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+
+  function newPlayer(){
+    return { x:(AX0+AX1)/2, y:(AY0+AY1)/2, hp:110, maxhp:110, baseSpeed:11.5,
+             level:1, xp:0, xpNext:4, hurtCd:0, revives:0,
+             weapons:[{id:'bolt', level:1, timer:0}], pass:{} };
+  }
+  const dmgMul  = () => (1 + 0.12*(player.pass.power||0)) * (1 + 0.08*meta.up.ferocity);
+  const cdMul   = () => Math.pow(0.92, player.pass.haste||0) * Math.pow(0.94, meta.up.alacrity);
+  const spd     = () => player.baseSpeed * (1 + 0.09*(player.pass.swift||0)) * (1 + 0.06*meta.up.fleet);
+  const magnetR = () => 3.2 * (1 + 0.35*(player.pass.magnet||0)) * (1 + 0.25*meta.up.lodestone);
+  const xpMul   = () => 1 + 0.12*meta.up.wisdom;
+
+  function startRun(){
+    player=newPlayer(); enemies=[]; projs=[]; novas=[]; gems=[]; fx=[];
+    // permanent Arsenal upgrades
+    player.maxhp = 110 + 15*meta.up.vitality; player.hp = player.maxhp;
+    player.revives = meta.up.revival;
+    const spare=Object.keys(WDEF).filter(id=>!WDEF[id].evolved && id!=='bolt');
+    for(let i=0;i<meta.up.armory && spare.length;i++)
+      player.weapons.push({ id:spare.splice(Math.floor(rnd()*spare.length),1)[0], level:1, timer:0 });
+    T=0; kills=0; spawnTimer=0; surgeTimer=0; shake=0; state='play';
+    bossTimer=BOSS_EVERY; bossWarn=0; bossIndex=0; activeBoss=null;
+    runBosses=0; runEssence=0;
+    sStart();
+  }
+  function buyUpgrade(){
+    const u=MUP[shopSel], lv=meta.up[u.id];
+    if(lv>=u.max){ beep(140,0.09,'square',0.04); return; }
+    const c=mCost(u,lv);
+    if(meta.essence<c){ beep(120,0.12,'square',0.04); return; }
+    meta.essence-=c; meta.up[u.id]=lv+1; saveMeta(); sLevel();
+  }
+  function toTitle(){ state='title'; }
+
+  // ---- Effects -----------------------------------------------------
+  function pop(x,y,color,glyph,n){
+    n=n||4;
+    for(let i=0;i<n;i++){ const a=rnd()*6.2832, s=2+rnd()*5;
+      fx.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,ch:glyph||'∙',color,life:0.3+rnd()*0.25,max:0.55}); }
+  }
+  function shakeAdd(a){ shake=Math.min(7, shake+a); }
+
+  // ---- Spawning ----------------------------------------------------
+  function spawnEnemy(eliteMul){
+    if(enemies.length>=MAX_ENEMIES) return;
+    const avail = EDEF.filter(e=>e[7]<=T);
+    // Mostly a mix of everything unlocked, with a taste for the newest horror.
+    let idx = Math.floor(rnd()*avail.length);
+    if(rnd()<0.35) idx = avail.length-1;
+    const d = avail[idx];
+    const hpMul=(1+T*0.013)*(eliteMul||1), dgMul=1+T*0.008, spMul=1+T*0.0015;
+    // Pick a point on the arena perimeter.
+    let x,y;
+    if(rnd()<0.5){ x = rnd()<0.5 ? AX0 : AX1; y = AY0+rnd()*(AY1-AY0); }
+    else         { y = rnd()<0.5 ? AY0 : AY1; x = AX0+rnd()*(AX1-AX0); }
+    enemies.push({ x,y, ch:d[0], name:d[1], hp:d[2]*hpMul, maxhp:d[2]*hpMul,
+      spd:d[3]*spMul, dmg:d[4]*dgMul, xp:d[5], color:d[6], flash:0, elite:!!eliteMul });
+  }
+
+  function spawnBoss(){
+    const b=BOSSES[Math.min(bossIndex, BOSSES.length-1)];
+    // Bosses keep scaling past the end of the table.
+    const over=Math.max(0, bossIndex-(BOSSES.length-1));
+    const hp=b[2]*(1+over*0.8);
+    let x,y;
+    if(rnd()<0.5){ x = rnd()<0.5 ? AX0 : AX1; y=(AY0+AY1)/2; }
+    else         { y = rnd()<0.5 ? AY0 : AY1; x=(AX0+AX1)/2; }
+    activeBoss={ x,y, ch:b[0], name:b[1], hp, maxhp:hp, spd:b[3], dmg:b[4]*(1+over*0.25),
+                 xp:60, color:b[5], flash:0, elite:true, boss:true };
+    enemies.push(activeBoss);
+    bossIndex++;
+  }
+
+  // ---- Weapons -----------------------------------------------------
+  function nearest(x,y,maxD){
+    let bd = maxD===undefined ? Infinity : maxD, b=null;
+    for(const e of enemies){ const d=Math.hypot(e.x-x,e.y-y); if(d<bd){ bd=d; b=e; } }
+    return b;
+  }
+  function fireProj(x,y,dx,dy,dmg,pierce,speed,ch,color,life){
+    const m=Math.hypot(dx,dy)||1;
+    projs.push({ x,y, vx:dx/m*speed, vy:dy/m*speed, dmg, pierce, ch, color, life:life||2.2 });
+  }
+  function updateWeapons(dt){
+    orbAngle += 2.6*dt;
+    for(const w of player.weapons){
+      const d=WDEF[w.id];
+      w.timer -= dt;
+      if(d.kind==='proj'){
+        if(w.timer<=0){
+          w.timer = d.cd(w.level)*cdMul();
+          const n=d.count(w.level);
+          let hit=false;
+          for(let i=0;i<n;i++){
+            const tgt=nearest(player.x,player.y);
+            if(!tgt) break;
+            hit=true;
+            // fan the extra bolts slightly so they don't stack perfectly
+            const a=Math.atan2(tgt.y-player.y,tgt.x-player.x)+(i-(n-1)/2)*0.16;
+            fireProj(player.x,player.y,Math.cos(a),Math.sin(a),d.dmg(w.level)*dmgMul(),d.pierce(w.level),d.speed,d.glyph,d.color);
+          }
+          if(hit) gated('shoot',110,()=>beep(680,0.03,'square',0.015,900));
+        }
+      } else if(d.kind==='spread'){
+        if(w.timer<=0){
+          w.timer = d.cd(w.level)*cdMul();
+          const n=d.count(w.level), base=rnd()*6.2832, pc=d.pierce?d.pierce(w.level):1;
+          for(let i=0;i<n;i++){ const a=base+i*6.2832/n;
+            fireProj(player.x,player.y,Math.cos(a),Math.sin(a),d.dmg(w.level)*dmgMul(),pc,d.speed,d.glyph,d.color,d.life); }
+          gated('scythe',150,()=>beep(300,0.07,'sawtooth',0.03,520));
+        }
+      } else if(d.kind==='aura'){
+        if(w.timer<=0){
+          w.timer = d.tick;
+          const r=d.radius(w.level), dm=d.dmg(w.level)*dmgMul();
+          for(const e of enemies) if(dist(e,player)<=r) hurtEnemy(e,dm);
+        }
+      } else if(d.kind==='orbit'){
+        if(w.timer<=0){
+          w.timer = d.tick;
+          const n=d.count(w.level), r=d.radius(w.level), dm=d.dmg(w.level)*dmgMul();
+          for(let i=0;i<n;i++){
+            const a=orbAngle+i*6.2832/n, ox=player.x+Math.cos(a)*r, oy=player.y+Math.sin(a)*r;
+            for(const e of enemies) if(Math.hypot(e.x-ox,e.y-oy)<1.0) hurtEnemy(e,dm);
+          }
+        }
+      } else if(d.kind==='nova'){
+        if(w.timer<=0){
+          w.timer = d.cd(w.level)*cdMul();
+          novas.push({ x:player.x, y:player.y, r:0.4, maxR:d.maxR(w.level), dmg:d.dmg(w.level)*dmgMul(), hit:[] });
+          sNova(); shakeAdd(0.8);
+        }
+      }
+    }
+  }
+
+  // ---- Damage ------------------------------------------------------
+  function hurtEnemy(e,dmg){
+    if(e.hp<=0) return;
+    e.hp -= dmg; e.flash=0.09;
+    if(e.hp<=0){
+      kills++;
+      if(e.boss){
+        // A boss bursts into a fountain of XP — usually several levels at once.
+        pop(e.x,e.y,col(e.color,'hi'),'✦',30);
+        for(let i=0;i<16;i++){ const a=rnd()*6.2832, r=rnd()*2.5;
+          gems.push({ x:e.x+Math.cos(a)*r, y:e.y+Math.sin(a)*r, val:5, t:0 }); }
+        if(activeBoss===e) activeBoss=null;
+        runBosses++; shakeAdd(6); sBossDie();
+      } else {
+        pop(e.x,e.y,col(e.color,'hi'),'∙',e.elite?9:4);
+        gems.push({ x:e.x, y:e.y, val:e.xp, t:0 });
+        sKill();
+        if(e.elite) shakeAdd(1.5);
+      }
+    }
+  }
+  function hurtPlayer(dmg){
+    if(player.hurtCd>0) return;
+    player.hp -= dmg; player.hurtCd=0.6;
+    shakeAdd(Math.min(4, 1.2+dmg*0.08)); sHurt();
+    fx.push({ type:'hurt', life:0.22, max:0.22, x:0,y:0,vx:0,vy:0,ch:'',color:'' });
+    if(player.hp<=0){
+      if(player.revives>0){          // Arsenal: Revival
+        player.revives--; player.hp=Math.round(player.maxhp*0.5); player.hurtCd=1.8;
+        pop(player.x,player.y,col(UI.good,'hi'),'✦',28); shakeAdd(5); sEvolve();
+      } else { player.hp=0; endRun(); }
+    }
+  }
+  function endRun(){
+    state='dead'; sDead(); shakeAdd(6);
+    runEssence = Math.round(T*0.8 + kills*0.35 + player.level*4 + runBosses*30);
+    meta.essence += runEssence; saveMeta();
+    best.runs=(best.runs||0)+1;
+    if(T>best.time) best.time=T;
+    if(kills>best.kills) best.kills=kills;
+    if(player.level>best.level) best.level=player.level;
+    saveBest();
+  }
+  const score = () => Math.round(T*10 + kills*3 + player.level*25);
+
+  // ---- Level-ups ---------------------------------------------------
+  function buildChoices(){
+    // An available evolution always gets a slot — it's the payoff moment.
+    const evos=[];
+    for(const w of player.weapons){
+      const ev=EVOLVE[w.id];
+      if(ev && w.level>=WDEF[w.id].max && (player.pass[ev.passive]||0)>=ev.need)
+        evos.push({ kind:'evo', id:w.id, into:ev.into, label:WDEF[ev.into].name, sub:'★ EVOLUTION',
+                    blurb:WDEF[ev.into].blurb, color:WDEF[ev.into].color, evo:true });
+    }
+    const pool=[];
+    for(const w of player.weapons){ const d=WDEF[w.id];
+      if(w.level<d.max) pool.push({kind:'wup', id:w.id, label:d.name, sub:'LV '+w.level+' → '+(w.level+1), blurb:d.blurb, color:d.color}); }
+    if(player.weapons.length<MAX_WEAPONS)
+      for(const id in WDEF) if(!WDEF[id].evolved && !player.weapons.some(w=>w.id===id))
+        pool.push({kind:'wnew', id, label:WDEF[id].name, sub:'NEW WEAPON', blurb:WDEF[id].blurb, color:WDEF[id].color});
+    for(const id in PDEF){ const lv=player.pass[id]||0;
+      if(lv<PDEF[id].max) pool.push({kind:'pass', id, label:PDEF[id].name, sub:lv?('LV '+lv+' → '+(lv+1)):'NEW', blurb:PDEF[id].blurb, color:UI.hi}); }
+    for(let i=pool.length-1;i>0;i--){ const j=Math.floor(rnd()*(i+1)); const t=pool[i]; pool[i]=pool[j]; pool[j]=t; }
+    const out=evos.slice(0,3);
+    for(const p of pool){ if(out.length>=3) break; out.push(p); }
+    if(!out.length) out.push({kind:'heal', label:'Restore', sub:'—', blurb:'Recover 40 HP', color:UI.good});
+    return out;
+  }
+  function applyChoice(c){
+    if(c.kind==='wup'){ const w=player.weapons.find(w=>w.id===c.id); if(w) w.level++; }
+    else if(c.kind==='evo'){
+      const w=player.weapons.find(w=>w.id===c.id);
+      if(w){ w.id=c.into; w.level=1; w.timer=0; }
+      sEvolve(); shakeAdd(5); pop(player.x,player.y,col(WDEF[c.into].color,'hi'),'✦',24);
+    }
+    else if(c.kind==='wnew'){ player.weapons.push({id:c.id, level:1, timer:0}); }
+    else if(c.kind==='pass'){
+      player.pass[c.id]=(player.pass[c.id]||0)+1;
+      if(c.id==='vigor'){ player.maxhp+=18; player.hp=Math.min(player.maxhp, player.hp+18); }
+    }
+    else if(c.kind==='heal'){ player.hp=Math.min(player.maxhp, player.hp+40); }
+    pop(player.x,player.y,col(UI.accent,'accent'),'✦',10); shakeAdd(1.2); sPickUp();
+    // Another level may already be banked.
+    if(player.xp>=player.xpNext){ levelUp(); } else { state='play'; }
+  }
+  function levelUp(){
+    player.xp-=player.xpNext; player.level++;
+    player.xpNext=Math.round(4*Math.pow(1.22, player.level-1));
+    choices=buildChoices(); choiceSel=0; state='levelup'; sLevel();
+  }
+
+  // ---- Update ------------------------------------------------------
+  const held={up:false,down:false,left:false,right:false};
+  function update(dt){
+    T+=dt;
+    if(player.hurtCd>0) player.hurtCd-=dt;
+    if(player.pass.regen) player.hp=Math.min(player.maxhp, player.hp+0.6*player.pass.regen*dt);
+
+    // movement
+    let dx=(held.right?1:0)-(held.left?1:0), dy=(held.down?1:0)-(held.up?1:0);
+    if(dx||dy){ const m=Math.hypot(dx,dy); player.x+=dx/m*spd()*dt; player.y+=dy/m*spd()*dt; }
+    player.x=clamp(player.x,AX0,AX1); player.y=clamp(player.y,AY0,AY1);
+
+    updateWeapons(dt);
+
+    // projectiles
+    for(let i=projs.length-1;i>=0;i--){
+      const p=projs[i];
+      p.x+=p.vx*dt; p.y+=p.vy*dt; p.life-=dt;
+      if(p.life<=0 || p.x<AX0-2||p.x>AX1+2||p.y<AY0-2||p.y>AY1+2){ projs.splice(i,1); continue; }
+      for(const e of enemies){
+        if(e.hp>0 && Math.hypot(e.x-p.x,e.y-p.y)<0.85){
+          hurtEnemy(e,p.dmg);
+          if(p.pierce>0){ p.pierce--; } else { projs.splice(i,1); }
+          break;
+        }
+      }
+    }
+    // nova rings
+    for(let i=novas.length-1;i>=0;i--){
+      const n=novas[i]; n.r+=16*dt;
+      for(const e of enemies){
+        if(e.hp>0 && n.hit.indexOf(e)<0 && Math.abs(dist(e,n)-n.r)<0.9){ n.hit.push(e); hurtEnemy(e,n.dmg); }
+      }
+      if(n.r>=n.maxR) novas.splice(i,1);
+    }
+    // enemies
+    spawnTimer-=dt;
+    if(spawnTimer<=0){
+      spawnTimer=Math.max(0.20, 1.2-T*0.005);
+      const per=Math.min(5, 1+Math.floor(T/75));
+      for(let i=0;i<per;i++) spawnEnemy(0);
+    }
+    surgeTimer-=dt;
+    if(surgeTimer<=0){ surgeTimer=60; if(T>60) for(let i=0;i<3+Math.floor(T/90);i++) spawnEnemy(2.5); }
+
+    // boss cycle: telegraph, then the thing itself
+    if(!activeBoss && bossWarn<=0){
+      bossTimer-=dt;
+      if(bossTimer<=0){ bossTimer=BOSS_EVERY; bossWarn=2.4; sWarn(); shakeAdd(2); }
+    }
+    if(bossWarn>0){ bossWarn-=dt; if(bossWarn<=0){ spawnBoss(); shakeAdd(4); } }
+
+    for(let i=enemies.length-1;i>=0;i--){
+      const e=enemies[i];
+      if(e.hp<=0){ enemies.splice(i,1); continue; }
+      if(e.flash>0) e.flash-=dt;
+      const d=dist(e,player)||1;
+      e.x+=(player.x-e.x)/d*e.spd*dt; e.y+=(player.y-e.y)/d*e.spd*dt;
+      if(d<0.95) hurtPlayer(e.dmg);
+    }
+    // xp gems
+    const mr=magnetR();
+    for(let i=gems.length-1;i>=0;i--){
+      const g=gems[i], d=dist(g,player)||1;
+      if(d<mr){ const pull=Math.min(26, 7+ (mr-d)*7); g.x+=(player.x-g.x)/d*pull*dt; g.y+=(player.y-g.y)/d*pull*dt; }
+      if(d<0.8){
+        player.xp+=g.val*xpMul(); gems.splice(i,1); sPick();
+        if(player.xp>=player.xpNext && state==='play'){ levelUp(); }
+      }
+    }
+    updateFx(dt);
+  }
+  function updateFx(dt){
+    if(shake>0) shake=Math.max(0, shake-dt*9);
+    for(let i=fx.length-1;i>=0;i--){
+      const f=fx[i]; f.life-=dt;
+      if(f.type!=='hurt'){ f.x+=f.vx*dt; f.y+=f.vy*dt; }
+      if(f.life<=0) fx.splice(i,1);
+    }
+  }
+
+  // ---- Render ------------------------------------------------------
+  function px(x){ return x*CW+CW/2; }
+  function py(y){ return y*CH+CH/2; }
+  function glyph(ch,x,y,color){ ctx.fillStyle=color; ctx.fillText(ch, px(x), py(y)); }
+  function text(cx,cy,s,color){ ctx.fillStyle=color; for(let i=0;i<s.length;i++) ctx.fillText(s[i], px(cx+i), py(cy)); }
+  function boxRect(x0,y0,x1,y1,color){
+    ctx.fillStyle=color;
+    const put=(ch,x,y)=>ctx.fillText(ch,px(x),py(y));
+    put('┌',x0,y0); put('┐',x1,y0); put('└',x0,y1); put('┘',x1,y1);
+    for(let x=x0+1;x<x1;x++){ put('─',x,y0); put('─',x,y1); }
+    for(let y=y0+1;y<y1;y++){ put('│',x0,y); put('│',x1,y); }
+  }
+  const fmtTime = s => Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+
+  function render(){
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.fillStyle=theme().bg; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.font='bold '+Math.round(CH*0.8)+'px "Consolas","DejaVu Sans Mono","Courier New",monospace';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    if(shake>0) ctx.translate((rnd()*2-1)*shake,(rnd()*2-1)*shake);
+
+    if(state==='title'){ drawTitle(); ctx.setTransform(1,0,0,1,0,0); return; }
+
+    drawHud();
+    boxRect(0,3,COLS-1,ROWS-1, col(UI.dim,'faint'));
+
+    // gems, then enemies, then projectiles, then player on top
+    for(const g of gems) glyph(g.val>=5?'◆':'·', g.x, g.y, col(UI.xp,'accent'));
+    for(const e of enemies) glyph(e.ch, e.x, e.y, e.flash>0 ? col('#ffffff','hi') : col(e.color, e.elite?'accent':'mid'));
+    for(const n of novas){
+      const steps=Math.max(8, Math.round(n.r*7));
+      for(let i=0;i<steps;i++){ const a=i*6.2832/steps;
+        glyph('o', n.x+Math.cos(a)*n.r, n.y+Math.sin(a)*n.r*0.85, col(WDEF.nova.color,'hi')); }
+    }
+    for(const p of projs) glyph(p.ch, p.x, p.y, col(p.color,'hi'));
+    // orbiters
+    const ow=player.weapons.find(w=>w.id==='orbit');
+    if(ow){ const d=WDEF.orbit, n=d.count(ow.level), r=d.radius(ow.level);
+      for(let i=0;i<n;i++){ const a=orbAngle+i*6.2832/n;
+        glyph(d.glyph, player.x+Math.cos(a)*r, player.y+Math.sin(a)*r*0.85, col(d.color,'accent')); } }
+    // aura ring (visual only)
+    const aw=player.weapons.find(w=>w.id==='aura');
+    if(aw){ const r=WDEF.aura.radius(aw.level), steps=Math.max(10,Math.round(r*6));
+      for(let i=0;i<steps;i++){ const a=i*6.2832/steps;
+        glyph('·', player.x+Math.cos(a)*r, player.y+Math.sin(a)*r*0.85, col(WDEF.aura.color,'dim')); } }
+
+    if(player.hurtCd>0 && Math.floor(player.hurtCd*20)%2===0) glyph('@',player.x,player.y,col('#ffffff','hi'));
+    else glyph('@', player.x, player.y, col(UI.player,'hi'));
+
+    for(const f of fx){
+      if(f.type==='hurt'){
+        ctx.globalAlpha=(f.life/f.max)*0.3; ctx.fillStyle='#ff2323';
+        ctx.fillRect(CW, 3*CH, (COLS-2)*CW, (ROWS-3)*CH); ctx.globalAlpha=1;
+      } else {
+        ctx.globalAlpha=Math.max(0,f.life/f.max); glyph(f.ch,f.x,f.y,f.color); ctx.globalAlpha=1;
+      }
+    }
+
+    // boss health bar sits in the arena's top border
+    if(activeBoss && activeBoss.hp>0){
+      const bw=40, bf=Math.round(clamp(activeBoss.hp/activeBoss.maxhp,0,1)*bw);
+      const label='☠ '+activeBoss.name+' ';
+      const bx=Math.floor((COLS-(label.length+bw))/2);
+      text(bx,3,label, col(activeBoss.color,'accent'));
+      text(bx+label.length,3,'█'.repeat(bf)+'░'.repeat(bw-bf), col(activeBoss.color,'hi'));
+    }
+    if(bossWarn>0 && Math.floor(bossWarn*4)%2===0){
+      const w='⚠  S O M E T H I N G   V A S T   A P P R O A C H E S  ⚠';
+      text(Math.floor((COLS-w.length)/2), 6, w, col(UI.bad,'accent'));
+    }
+
+    if(state==='levelup') drawChoices();
+    if(state==='paused') drawBanner('P A U S E D','press P to resume',UI.accent);
+    if(state==='dead') drawDead();
+    ctx.setTransform(1,0,0,1,0,0);
+  }
+
+  function drawHud(){
+    text(1,0,'SWARM', col(UI.accent,'accent'));
+    text(9,0,'⏱ '+fmtTime(T), col(UI.hi,'hi'));
+    text(20,0,'LV '+player.level, col(UI.hi,'hi'));
+    text(28,0,'☠ '+kills, col(UI.mid,'mid'));
+    text(37,0,'SCORE '+score(), col(UI.mid,'mid'));
+    text(52,0,'best '+fmtTime(best.time), col(UI.dim,'dim'));
+    // HP bar
+    const hw=26, hf=Math.round(clamp(player.hp/player.maxhp,0,1)*hw);
+    const hc = player.hp/player.maxhp>0.5?UI.good : player.hp/player.maxhp>0.25?UI.accent:UI.bad;
+    text(1,1,'HP', col(UI.mid,'mid'));
+    text(4,1,'█'.repeat(hf)+'░'.repeat(hw-hf), col(hc,'hi'));
+    text(4+hw+2,1,Math.ceil(player.hp)+'/'+player.maxhp, col(UI.mid,'mid'));
+    // weapon list
+    let wx=44;
+    for(const w of player.weapons){ const d=WDEF[w.id];
+      text(wx,1,d.glyph+(d.evolved?'★':String(w.level)), col(d.color,'accent')); wx+=4; }
+    // XP bar
+    const xw=COLS-8, xf=Math.round(clamp(player.xp/player.xpNext,0,1)*xw);
+    text(1,2,'XP', col(UI.mid,'mid'));
+    text(4,2,'▓'.repeat(xf)+'░'.repeat(Math.max(0,xw-xf)), col(UI.xp,'accent'));
+  }
+
+  function panel(x0,y0,x1,y1,color){
+    ctx.fillStyle='rgba(0,0,0,0.93)';
+    ctx.fillRect(x0*CW, y0*CH, (x1-x0+1)*CW, (y1-y0+1)*CH);
+    boxRect(x0,y0,x1,y1,color);
+  }
+  function drawChoices(){
+    const y0=10, y1=23, cw=20, gap=2;
+    const totalW=choices.length*cw+(choices.length-1)*gap;
+    const sx=Math.floor((COLS-totalW)/2);
+    const t1='L E V E L  '+player.level;
+    text(Math.floor((COLS-t1.length)/2), y0-3, t1, col(UI.accent,'accent'));
+    const t2='choose an upgrade';
+    text(Math.floor((COLS-t2.length)/2), y0-2, t2, col(UI.mid,'mid'));
+    const midY=Math.floor((y0+y1)/2);
+    for(let i=0;i<choices.length;i++){
+      const c=choices[i], x0=sx+i*(cw+gap), x1=x0+cw-1, sel=i===choiceSel;
+      panel(x0,y0,x1,y1, sel?col(UI.accent,'accent'):(c.evo?col(c.color,'accent'):col(UI.dim,'faint')));
+      if(sel){                                   // unmistakable cursor
+        text(x0-1, midY, '▶', col(UI.accent,'accent'));
+        text(x1+1, midY, '◀', col(UI.accent,'accent'));
+        text(x0+1, y0+1, '─'.repeat(cw-2), col(UI.accent,'accent'));
+      }
+      text(x0+2,y0+2,'['+(i+1)+']', col(sel?UI.accent:UI.dim, sel?'accent':'faint'));
+      text(x0+2,y0+4, c.label.slice(0,cw-4), col(c.color, (sel||c.evo)?'hi':'mid'));
+      text(x0+2,y0+5, c.sub.slice(0,cw-4), col(c.evo?c.color:(sel?UI.hi:UI.mid), (sel||c.evo)?'hi':'dim'));
+      const words=c.blurb.split(' '); let line='', ly=y0+7;
+      for(const w of words){
+        if((line+' '+w).trim().length>cw-4){ text(x0+2,ly,line,col(UI.mid, sel?'mid':'dim')); ly++; line=w; }
+        else line=(line+' '+w).trim();
+      }
+      if(line) text(x0+2,ly,line,col(UI.mid, sel?'mid':'dim'));
+    }
+    const hint='◄ ►  move        ENTER / SPACE  take it        1 2 3  quick pick';
+    text(Math.floor((COLS-hint.length)/2), y1+2, hint, col(UI.mid,'mid'));
+  }
+  function drawBanner(title,sub,color){
+    const w=Math.max(title.length,sub.length)+8, x0=Math.floor((COLS-w)/2), y0=14;
+    panel(x0,y0,x0+w-1,y0+4, col(color,'accent'));
+    text(Math.floor((COLS-title.length)/2), y0+1, title, col(color,'hi'));
+    text(Math.floor((COLS-sub.length)/2), y0+3, sub, col(UI.mid,'mid'));
+  }
+  function drawDead(){
+    const lines=[
+      'Survived   '+fmtTime(T),
+      'Kills      '+kills,
+      'Level      '+player.level,
+      'Bosses     '+runBosses,
+      'SCORE      '+score(),
+      '',
+      '❖ Essence earned   +'+runEssence,
+      '❖ In the Arsenal    '+meta.essence,
+      '',
+      'press ENTER to return',
+    ];
+    const w=34, x0=Math.floor((COLS-w)/2), y0=10;
+    panel(x0,y0,x0+w-1,y0+lines.length+3, col(UI.bad,'accent'));
+    text(Math.floor((COLS-13)/2), y0+1, 'Y O U   D I E D', col(UI.bad,'hi'));
+    for(let i=0;i<lines.length;i++){
+      const isScore=lines[i].indexOf('SCORE')>=0, isEss=lines[i].indexOf('❖')>=0;
+      const c = isScore ? UI.accent : isEss ? UI.xp : (i===lines.length-1?UI.accent:UI.mid);
+      text(x0+4, y0+3+i, lines[i], col(c, (isScore||isEss)?'accent':'mid'));
+    }
+  }
+  function drawTitle(){
+    boxRect(0,0,COLS-1,ROWS-1, col(UI.dim,'faint'));
+    const b='S   W   A   R   M';
+    text(Math.floor((COLS-b.length)/2), 2, b, col(UI.accent,'accent'));
+    const s='an ASCII survivors game';
+    text(Math.floor((COLS-s.length)/2), 4, s, col(UI.mid,'dim'));
+    text(2,6,'─'.repeat(COLS-4), col(UI.dim,'faint'));
+
+    // left: how it works + records
+    const LX=3;
+    text(LX,8,'HOW IT WORKS', col(UI.accent,'accent'));
+    const info=['You never attack — your weapons','fire themselves. Move to dodge,','gather ◆ to level, and choose','an upgrade. Max a weapon while','holding the right passive and it','EVOLVES. A boss every 90s.'];
+    for(let i=0;i<info.length;i++) text(LX,9+i,info[i], col(UI.mid,'mid'));
+    text(LX,17,'RECORDS', col(UI.accent,'accent'));
+    text(LX,18,'best time   '+fmtTime(best.time), col(UI.hi,'hi'));
+    text(LX,19,'best kills  '+best.kills, col(UI.hi,'hi'));
+    text(LX,20,'best level  '+best.level, col(UI.hi,'hi'));
+    text(LX,21,'runs        '+(best.runs||0), col(UI.mid,'mid'));
+
+    // right: the Arsenal
+    const SX=36;
+    text(SX,8,'❖ THE ARSENAL', col(UI.accent,'accent'));
+    text(SX+22,8, meta.essence+' ❖', col(UI.xp,'hi'));
+    for(let i=0;i<MUP.length;i++){
+      const u=MUP[i], lv=meta.up[u.id], sel=i===shopSel, maxed=lv>=u.max;
+      const cost=maxed?'MAX':(mCost(u,lv)+' ❖');
+      const afford=!maxed && meta.essence>=mCost(u,lv);
+      text(SX,10+i,(sel?'▶ ':'  ')+u.name, col(sel?UI.hi:UI.mid, sel?'hi':'mid'));
+      text(SX+12,10+i,'●'.repeat(lv)+'○'.repeat(u.max-lv), col(sel?UI.accent:UI.dim, sel?'accent':'dim'));
+      text(SX+20,10+i,cost, col(maxed?UI.dim:(afford?UI.good:UI.bad), maxed?'faint':(afford?'hi':'dim')));
+    }
+    text(SX,19,'» '+MUP[shopSel].blurb, col(UI.xp,'mid'));
+    text(SX,21,'Essence is earned every run —', col(UI.dim,'dim'));
+    text(SX,22,'win or lose. Spend it here.', col(UI.dim,'dim'));
+
+    text(2,29,'─'.repeat(COLS-4), col(UI.dim,'faint'));
+    const c1='↑ ↓  choose      →  buy      ENTER  dive in';
+    text(Math.floor((COLS-c1.length)/2), 30, c1, col(UI.accent,'accent'));
+    const c2='WASD / arrows move    P pause    T theme    C CRT    M mute';
+    text(Math.floor((COLS-c2.length)/2), 31, c2, col(UI.dim,'dim'));
+  }
+
+  // ---- Input -------------------------------------------------------
+  const MOVEK={ arrowup:'up', w:'up', arrowdown:'down', s:'down',
+                arrowleft:'left', a:'left', arrowright:'right', d:'right' };
+  window.addEventListener('keydown', e=>{
+    const k=e.key.toLowerCase();
+    // Display toggles work on every screen.
+    if(k==='t'){ themeKey=ORDER[(ORDER.indexOf(themeKey)+1)%ORDER.length]; store.set('swarm_theme',themeKey); e.preventDefault(); return; }
+    if(k==='c'){ crt=!crt; store.set('swarm_crt',crt?'1':'0'); applyCrt(); e.preventDefault(); return; }
+    if(k==='m'){ muted=!muted; store.set('swarm_mute',muted?'1':'0'); if(!muted) beep(880,0.06,'triangle',0.05); e.preventDefault(); return; }
+
+    // IMPORTANT: menus claim the movement keys before movement does, so you can
+    // pick an upgrade without taking your hand off WASD / the arrows.
+    if(state==='levelup'){
+      if(k==='1'||k==='2'||k==='3'){ const i=+k-1; if(i<choices.length){ choiceSel=i; applyChoice(choices[i]); } }
+      else if(k==='arrowleft'||k==='a'||k==='arrowup'||k==='w'){ choiceSel=(choiceSel+choices.length-1)%choices.length; sMove(); }
+      else if(k==='arrowright'||k==='d'||k==='arrowdown'||k==='s'){ choiceSel=(choiceSel+1)%choices.length; sMove(); }
+      else if(k==='enter'||k===' ') applyChoice(choices[choiceSel]);
+      e.preventDefault(); return;
+    }
+    if(state==='title'){
+      if(k==='enter'||k===' ') startRun();
+      else if(k==='arrowup'||k==='w'){ shopSel=(shopSel+MUP.length-1)%MUP.length; sMove(); }
+      else if(k==='arrowdown'||k==='s'){ shopSel=(shopSel+1)%MUP.length; sMove(); }
+      else if(k==='arrowright'||k==='d') buyUpgrade();
+      e.preventDefault(); return;
+    }
+    if(state==='dead'){ if(k==='enter'||k===' ') toTitle(); e.preventDefault(); return; }
+    if(k==='p'){ state = state==='paused' ? 'play' : (state==='play'?'paused':state); e.preventDefault(); return; }
+
+    if(MOVEK[k]){ held[MOVEK[k]]=true; e.preventDefault(); return; }
+  });
+  window.addEventListener('keyup', e=>{
+    const k=e.key.toLowerCase();
+    if(MOVEK[k]){ held[MOVEK[k]]=false; e.preventDefault(); }
+  });
+  // Don't keep "running" if the window loses focus mid-hold.
+  window.addEventListener('blur', ()=>{ held.up=held.down=held.left=held.right=false; });
+
+  // ---- Main loop ---------------------------------------------------
+  function frame(t){
+    const dt=Math.min(0.05,(t-lastT)/1000)||0; lastT=t;
+    if(state==='play') update(dt); else updateFx(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  lastT=now();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
