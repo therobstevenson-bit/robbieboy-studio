@@ -99,13 +99,47 @@ export default async function ProjectDetailPage({ params }: ProjectPageProps) {
               </span>
             ))}
           </div>
+
+          {project.playUrl ? (
+            <div className="mt-8 flex flex-wrap items-center gap-x-4 gap-y-3">
+              <a
+                href={project.playUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-xl border border-sky-500/50 bg-sky-500/15 px-5 py-3 text-sm font-semibold text-sky-100 transition hover:border-sky-400 hover:bg-sky-500/25"
+              >
+                <span aria-hidden>▶</span>
+                Play in a new tab
+                <span aria-hidden className="text-sky-300/70">
+                  ↗
+                </span>
+              </a>
+              <a
+                href="#play"
+                className="text-sm text-zinc-500 underline-offset-4 transition hover:text-zinc-300 hover:underline"
+              >
+                or play it inline below
+              </a>
+            </div>
+          ) : null}
         </div>
 
         {project.playUrl ? (
-          <section className="mx-auto max-w-5xl px-6 pt-12">
-            <h2 className="mb-4 text-xs font-semibold uppercase tracking-[0.2em] text-zinc-500">
-              Play it
-            </h2>
+          <section id="play" className="mx-auto max-w-5xl px-6 pt-12">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.2em] text-zinc-500">
+                Play it
+              </h2>
+              <a
+                href={project.playUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-sky-400 transition hover:text-sky-300"
+              >
+                Open in a new tab
+                <span aria-hidden>↗</span>
+              </a>
+            </div>
             <ProjectPlayer
               src={project.playUrl}
               title={project.name}
